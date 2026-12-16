@@ -1,0 +1,3800 @@
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+HAProxy проверяет REST API Patroni (GET /primary на порту 8008, ответ 200 OK только на лидере - а как HAProxy узнает кто лидер или он всем подряд шлет запросы
+Да, HAProxy отправляет HTTP-запросы (GET /primary) всем серверам подряд, которые прописаны в его backend-секции. У HAProxy нет предварительного знания о топологии кластера — он сам вычисляет лидера методом опроса (health checks).
+Вот как это работает пошагово:
+1. Периодический опрос всех узлов
+В конфигурации HAProxy указан список всех нод PostgreSQL/Patroni. С заданным интервалом (например, каждые 2 секунды, параметр inter 2s) HAProxy параллельно стучится на порт 8008 к каждой ноде из списка.
+2. Фильтрация по HTTP-статусу
+Каждая нода Patroni отвечает в зависимости от своей текущей роли в кластере:
+Текущий лидер (Primary): возвращает код 200 OK. HAProxy помечает этот сервер как UP (активный) и начинает направлять на него клиентский трафик (порт 5432).
+Реплики (Standby): возвращают код 503 Service Unavailable. Для HAProxy код 503 означает провал проверки здоровья, поэтому он помечает эти узлы как DOWN (недоступные для записи) и не отправляет на них трафик.
+3. Реакция на смену лидера (Failover)
+Если текущий лидер падает или происходит переключение (switchover):
+Старый лидер перестает отвечать (или начинает отдавать 503). После пары неудачных проверок (например, fall 2) HAProxy исключает его из ротации.
+Patroni через etcd/Consul/ZooKeeper выбирает нового лидера среди реплик.
+Новый лидер при следующем опросе от HAProxy начинает отвечать 200 OK.
+После успешных проверок (rise 2) HAProxy помечает новый узел как UP и переключает весь поток запросов на него.
+Пример логики в конфиге HAProxy
+Чтобы это работало именно так, в конфиге обычно прописывают:
+
+
+backend postgres_primary
+    option httpchk GET /primary
+    http-check expect status 200
+    default-server inter 2s fall 2 rise 2 on-marked-down shutdown-sessions
+    server pg1 10.0.0.1:5432 check port 8008
+    server pg2 10.0.0.2:5432 check port 8008
+    server pg3 10.0.0.3:5432 check port 8008
+
+
+
+(Параметр on-marked-down shutdown-sessions принудительно разрывает старые зависшие соединения к бывшему лидеру, чтобы клиенты не висели в ожидании).
+
+
+
+
+а как тогда клиенты находят реад реплику
+
+Клиенты подключаются к отдельному порту (или IP-адресу) на самом HAProxy, а он уже сам распределяет запросы между живыми репликами.
+Для клиента архитектура выглядит максимально просто: он не знает реальных IP-адресов серверов баз данных. У клиента есть только два адреса (точки входа) от HAProxy: один для записи, другой для чтения.
+Вот как это устроено внутри HAProxy:
+1. Разделение по портам (Frontend)
+На HAProxy поднимаются два разных слушателя (фронтенда):
+Порт 5000 (Read/Write): сюда приложение отправляет запросы на запись (INSERT, UPDATE, DELETE) и критически важное чтение. HAProxy перенаправляет их в backend_primary.
+Порт 5001 (Read-Only): сюда приложение отправляет тяжелые аналитические запросы или простое чтение (SELECT). HAProxy перенаправляет их в backend_replicas.
+2. Как HAProxy находит реплики (GET /replica)
+Для второго бэкенда (backend_replicas) HAProxy использует точно такой же механизм опроса всех серверов подряд, но стучится на другой эндпоинт Patroni — GET /replica.
+Ответы серверов меняются зеркально:
+Реплики (Standby): отвечают 200 OK (при условии, что они живы и не слишком сильно отстают от мастера по репликации). HAProxy добавляет их в пул UP и балансирует нагрузку между ними (например, по алгоритму roundrobin или leastconn).
+Лидер (Primary): отвечает 503 Service Unavailable. Поэтому в этот пул он не попадает (если только вы специально не используете эндпоинт /read-only, который включает в балансировку и реплики, и самого лидера).
+
+
+В конфиге HAProxy просто добавляется вторая пара frontend + backend:
+
+
+# Точка входа для чтения (порт 5001)
+frontend ft_postgres_replicas
+    bind *:5001
+    default_backend bk_postgres_replicas
+
+# Пул реплик
+backend bk_postgres_replicas
+    balance roundrobin
+    option httpchk GET /replica
+    http-check expect status 200
+    default-server inter 2s fall 2 rise 2 on-marked-down shutdown-sessions
+    server pg1 10.0.0.1:5432 check port 8008
+    server pg2 10.0.0.2:5432 check port 8008
+    server pg3 10.0.0.3:5432 check port 8008
+
+
+Полезный нюанс: GET /replica vs GET /read-only
+Если в кластере всего 2 ноды (1 мастер и 1 реплика), и реплика упадет, то порт 5001 при проверке GET /replica перестанет работать (так как 200 OK не вернет никто).
+Чтобы избежать этого, часто используют проверку GET /read-only (или GET /replica?lag=10MB): тогда при падении всех реплик HAProxy начнет отправлять читающий трафик на мастер, чтобы приложение не упало с ошибкой подключения.
+
+
+
+Как настроить проверку с учетом отставания репликации (lag), чтобы клиенты не читали устаревшие данные , Как сделать так, чтобы при падении всех реплик чтение автоматически переключалось на мастер , напиши готовый конфиг со всеми рекомендуемыми параметрами для продакшена, Вариант подключения без HAProxy напрямую через параметры строки подключения драйвера PostgreSQL (target_session_attrs)
+
+Ниже, готовый продакшен-конфиг haproxy.cfg, в котором учтены защита от отставания репликации (lag), безопасный фолбэк чтения на мастер при падении всех реплик и оптимизация таймаутов под PostgreSQL.
+(Примечание: перед запуском в продакшене замените IP-адреса 10.0.0.x на ваши и обязательно смените пароль от страницы статистики stats auth).
+
+global
+    log /dev/log local0
+    log /dev/log local1 notice
+    chroot /var/lib/haproxy
+    stats socket /run/haproxy/admin.sock mode 660 level admin expose-fd listeners
+    stats timeout 30s
+    user haproxy
+    group haproxy
+    daemon
+
+    # Максимальное количество одновременных соединений на весь HAProxy
+    maxconn 10000
+
+defaults
+    log     global
+    mode    tcp
+    option  tcplog
+    option  dontlognull
+    retries 3
+
+    # Таймауты (критично для БД: слишком маленькие будут рвать долгие транзакции)
+    timeout connect 5s
+    timeout client  1h
+    timeout server  1h
+    timeout check   2s
+
+# ==============================================================================
+# 1. ВЕБ-ИНТЕРФЕЙС СТАТИСТИКИ (Мониторинг статуса нод)
+# ==============================================================================
+listen stats
+    bind *:7000
+    mode http
+    stats enable
+    stats uri /stats
+    stats refresh 5s
+    stats auth admin:StrongPasswordHere!
+
+# ==============================================================================
+# 2. ЗАПИСЬ И КРИТИЧНОЕ ЧТЕНИЕ (Primary / Master) -> Порт 5000
+# ==============================================================================
+frontend ft_postgres_primary
+    bind *:5000
+    maxconn 5000
+    default_backend bk_postgres_primary
+
+backend bk_postgres_primary
+    option httpchk
+    http-check send meth GET uri /primary
+    http-check expect status 200
+
+    # on-marked-down shutdown-sessions мгновенно рвет старые коннекты при смене лидера
+    default-server inter 2s fall 2 rise 2 on-marked-down shutdown-sessions maxconn 1000
+    server pg1 10.0.0.1:5432 check port 8008
+    server pg2 10.0.0.2:5432 check port 8008
+    server pg3 10.0.0.3:5432 check port 8008
+
+# ==============================================================================
+# 3. ТОЛЬКО ЧТЕНИЕ (Replicas + Fallback на Master) -> Порт 5001
+# ==============================================================================
+frontend ft_postgres_replicas
+    bind *:5001
+    maxconn 5000
+    default_backend bk_postgres_replicas
+
+backend bk_postgres_replicas
+    # leastconn лучше roundrobin для БД, так как запросы имеют разную длительность
+    balance leastconn
+
+    option httpchk
+    # Проверка /replica с допустимым отставанием не более 16 МБ (можно указать в байтах, например 16777216)
+    http-check send meth GET uri /replica?lag=16MB
+    http-check expect status 200
+
+    default-server inter 2s fall 2 rise 2 on-marked-down shutdown-sessions maxconn 1000
+
+    # Основные серверы (трафик идет только на реплики)
+    server pg1 10.0.0.1:5432 check port 8008
+    server pg2 10.0.0.2:5432 check port 8008
+    server pg3 10.0.0.3:5432 check port 8008
+
+    # Фолбэк (backup): активируются ТОЛЬКО если все реплики упали или отстали по lag.
+    # Запросы пойдут на мастер, чтобы приложение не падало с ошибкой.
+    # ВНИМАНИЕ: в современных версиях HAProxy требуется отдельная проверка для backup-серверов,
+    # либо использование отдельного backend. Ниже — самый надежный способ через отдельный пул:
+
+# ==============================================================================
+# НАДЕЖНЫЙ СПОСОБ ФОЛБЭКА НА МАСТЕР (через ACL в frontend)
+# ==============================================================================
+# Замените блок ft_postgres_replicas выше на этот, если используете HAProxy 2.2+:
+#
+# frontend ft_postgres_replicas
+#     bind *:5001
+#     maxconn 5000
+#     # Если в пуле реплик живых серверов меньше 1, переключаем трафик на мастер
+#     acl no_replicas nbsrv(bk_postgres_replicas) lt 1
+#     use_backend bk_postgres_primary if no_replicas
+#     default_backend bk_postgres_replicas
+
+
+Разбор ключевых продакшен-настроек
+Контроль отставания (uri /replica?lag=16MB)
+Patroni проверяет разницу между позицией WAL на мастере и реплике.
+Если реплика отстала больше чем на 16 МБ, Patroni вернёт 503 Service Unavailable. HAProxy выведет её из балансировки до тех пор, пока она не догонит мастер.
+Безопасный фолбэк на мастер (acl no_replicas nbsrv(...) lt 1)
+В HAProxy нельзя задать разные URL для httpchk внутри одного backend (один для основных серверов, другой для backup).
+Поэтому правильный паттерн для продакшена — правило на уровне frontend: если количество живых нод в bk_postgres_replicas падает до нуля (lt 1), HAProxy прозрачно направляет читающий трафик в bk_postgres_primary.
+Долгие таймауты (timeout client 1h, timeout server 1h)
+По умолчанию в HAProxy таймауты часто стоят по 30–50 секунд. Для веб-сервера это норма, но для PostgreSQL это убьёт любое долгое соединение из пула (например, PgBouncer или HikariCP) или долгий аналитический запрос.
+Балансировка leastconn
+В отличие от roundrobin, алгоритм leastconn отправляет новый запрос на ту реплику, у которой сейчас меньше всего активных соединений. Это спасает от ситуации, когда одна реплика «переваривает» тяжелый отчёт, а на неё продолжают сыпаться новые запросы.
+Вариант без HAProxy (target_session_attrs)
+Если вы не хотите поднимать HAProxy (и Keepalived для него), современные драйверы PostgreSQL (libpq, JDBC, psycopg3, pgx) умеют сами находить нужную ноду по списку хостов в строке подключения.
+Для записи (аналог порта 5000):
+
+postgresql://user:pass@10.0.0.1:5432,10.0.0.2:5432,10.0.0.3:5432/mydb?target_session_attrs=read-write
+
+Для чтения с реплик с фолбэком на мастер (аналог порта 5001):
+
+postgresql://user:pass@10.0.0.1:5432,10.0.0.2:5432,10.0.0.3:5432/mydb?target_session_attrs=prefer-standby
+ 
+(Минус этого подхода: драйвер не умеет проверять lag репликации, и при падении мастера переключение происходит медленнее, так как клиент перебирает хосты по таймауту).
+Если нужно, можем доработать конфигурацию под вашу инфраструктуру — подскажите:
+Используется ли PgBouncer в связке с HAProxy (это влияет на таймауты и maxconn)?
+Нужен ли конфиг Keepalived для организации плавающего IP (VIP) между двумя серверами HAProxy?
+
+
+
+
+Как настроить проверку с учетом отставания репликации (lag), чтобы клиенты не читали устаревшие данные ,
+Как сделать так, чтобы при падении всех реплик чтение автоматически переключалось на мастер , 
+напиши готовый конфиг со всеми рекомендуемыми параметрами для продакшена, 
+Вариант подключения без HAProxy напрямую через параметры строки подключения драйвера PostgreSQL (target_session_attrs)
+
+Ниже приведён полный, чистый продакшен-конфиг HAProxy, который сразу включает защиту от отставания репликации (lag) и автоматический фолбэк чтения на мастер, а также готовые строки подключения без HAProxy (target_session_attrs).
+В прошлом ответе правило фолбэка было вынесено в комментарий — здесь оно уже встроено в рабочую конфигурацию, чтобы файл можно было сразу скопировать и применить.
+1. Готовый продакшен-конфиг haproxy.cfg
+haproxy
+global
+    log /dev/log local0
+    log /dev/log local1 notice
+    chroot /var/lib/haproxy
+    stats socket /run/haproxy/admin.sock mode 660 level admin expose-fd listeners
+    stats timeout 30s
+    user haproxy
+    group haproxy
+    daemon
+
+    # Общий лимит соединений на процесс HAProxy
+    maxconn 10000
+
+defaults
+    log     global
+    mode    tcp
+    option  tcplog
+    option  dontlognull
+    retries 3
+
+    # Долгие таймауты, чтобы HAProxy не обрывал долгие транзакции и пулы коннектов
+    timeout connect 5s
+    timeout client  1h
+    timeout server  1h
+    timeout check   2s
+
+# ==============================================================================
+# 1. ВЕБ-ИНТЕРФЕЙС СТАТИСТИКИ (http://IP_HAPROXY:7000/stats)
+# ==============================================================================
+listen stats
+    bind *:7000
+    mode http
+    stats enable
+    stats uri /stats
+    stats refresh 5s
+    stats auth admin:ChangeThisPassword123!
+
+# ==============================================================================
+# 2. ТОЧКА ВХОДА ДЛЯ ЗАПИСИ (Primary / Master) -> Порт 5000
+# ==============================================================================
+frontend ft_postgres_primary
+    bind *:5000
+    maxconn 5000
+    default_backend bk_postgres_primary
+
+backend bk_postgres_primary
+    option httpchk
+    http-check send meth GET uri /primary
+    http-check expect status 200
+
+    # on-marked-down shutdown-sessions мгновенно сбрасывает зависшие сессии при смене лидера
+    default-server inter 2s fall 2 rise 2 on-marked-down shutdown-sessions maxconn 1000
+    server pg1 10.0.0.1:5432 check port 8008
+    server pg2 10.0.0.2:5432 check port 8008
+    server pg3 10.0.0.3:5432 check port 8008
+
+# ==============================================================================
+# 3. ТОЧКА ВХОДА ДЛЯ ЧТЕНИЯ (Replicas + Fallback на Master) -> Порт 5001
+# ==============================================================================
+frontend ft_postgres_replicas
+    bind *:5001
+    maxconn 5000
+
+    # ФОЛБЭК: если в пуле реплик 0 живых серверов, отправляем чтение на мастер
+    acl no_replicas nbsrv(bk_postgres_replicas) lt 1
+    use_backend bk_postgres_primary if no_replicas
+
+    default_backend bk_postgres_replicas
+
+backend bk_postgres_replicas
+    # Распределяем запросы на ноду с наименьшим числом активных соединений
+    balance leastconn
+
+    option httpchk
+    # КОНТРОЛЬ LAG: Patroni вернет 200 OK только если отставание реплики не превышает 16 МБ
+    http-check send meth GET uri /replica?lag=16MB
+    http-check expect status 200
+
+    default-server inter 2s fall 2 rise 2 on-marked-down shutdown-sessions maxconn 1000
+    server pg1 10.0.0.1:5432 check port 8008
+    server pg2 10.0.0.2:5432 check port 8008
+    server pg3 10.0.0.3:5432 check port 8008
+ 
+2. Как работают ключевые механизмы в этом конфиге
+Учёт отставания репликации (uri /replica?lag=16MB):
+Patroni сравнивает текущую позицию WAL на мастере и на реплике. Если реплика отстала больше чем на 16 МБ (можно указать любое значение, например 10MB или 10485760 в байтах), Patroni начинает отвечать кодом 503. HAProxy временно исключает эту реплику из пула чтения, пока она не догонит мастер.
+Автоматический фолбэк на мастер (acl no_replicas nbsrv(...) lt 1):
+Если все реплики упали или одновременно отстали по lag больше допустимого лимита, количество доступных серверов в bk_postgres_replicas становится равно 0. Условие lt 1 срабатывает, и порт 5001 прозрачно перенаправляет читающие запросы в bk_postgres_primary, спасая приложение от ошибок подключения.
+Защита от «зависших» соединений (on-marked-down shutdown-sessions):
+При падении лидера или сильном отставании реплики HAProxy не ждёт таймаута, а принудительно закрывает старые TCP-сессии к проблемной ноде, чтобы клиенты сразу переподключились к актуальному серверу.
+3. Вариант подключения без HAProxy (target_session_attrs)
+Если вы хотите полностью убрать HAProxy из архитектуры, современные драйверы PostgreSQL (на базе libpq, JDBC, psycopg3, pgx, node-postgres) поддерживают перечисление всех хостов кластера прямо в строке подключения. Драйвер сам перебирает узлы и проверяет их роль.
+Назначение	Строка подключения (URI)	Поведение драйвера
+Только запись (аналог порта 5000)	postgresql://user:pass@10.0.0.1:5432,10.0.0.2:5432,10.0.0.3:5432/dbname?target_session_attrs=read-write	Ищет ноду, которая разрешает запись (Primary).
+Чтение с фолбэком на мастер (аналог порта 5001)	postgresql://user:pass@10.0.0.1:5432,10.0.0.2:5432,10.0.0.3:5432/dbname?target_session_attrs=prefer-standby	Сначала пытается подключиться к реплике (standby). Если ни одна реплика не отвечает — подключается к мастеру.
+Строго только реплики (без мастера)	postgresql://user:pass@10.0.0.1:5432,10.0.0.2:5432,10.0.0.3:5432/dbname?target_session_attrs=standby	Подключается только к репликам; если они недоступны — выдаёт ошибку.
+Сравнение подходов: когда что выбрать
+HAProxy выигрывает, когда нужно контролировать lag репликации, равномерно балансировать нагрузку (leastconn) между несколькими репликами и обеспечивать быстрое переключение без ожидания сетевых таймаутов на стороне приложения.
+target_session_attrs выигрывает в простых инсталляциях, когда не хочется поддерживать отдельный слой балансировщиков (HAProxy + Keepalived) и допускается чтение с реплик без жёсткой проверки на отставание WAL. (Совет: при использовании prefer-standby добавляйте параметр load_balance_hosts=random, чтобы клиенты не стучались всегда на первую реплику из списка).
+Если нужно адаптировать конфигурацию под вашу среду, уточните:
+Версию HAProxy (в версиях ниже 2.2 синтаксис http-check send отличается)
+Наличие PgBouncer перед PostgreSQL (потребуется скорректировать лимиты maxconn и параметры пулинга)
+Необходимость настройки Keepalived для отказоустойчивости самого HAProxy
+
+
+
+
+обьясни эту часть кнофига:     global
+    log /dev/log local0
+    log /dev/log local1 notice
+    chroot /var/lib/haproxy
+    stats socket /run/haproxy/admin.sock mode 660 level admin expose-fd listeners
+    stats timeout 30s
+    user haproxy
+    group haproxy
+    daemon
+Секция global задает системные настройки всего процесса HAProxy на уровне операционной системы (логирование, безопасность, права доступа и управление), которые не относятся к конкретным портам или серверам баз данных.
+Разбор каждой директивы по порядку:
+1. Логирование
+log /dev/log local0 — отправляет все логи (подключения, ошибки, смену статусов серверов) в системный журнал (rsyslog или systemd-journald) через сокет /dev/log в категорию local0.
+log /dev/log local1 notice — дублирует в категорию local1 только важные системные события уровня notice и выше (например, старт/остановка HAProxy, падение или восстановление ноды БД), отсекая обычный поток клиентских подключений.
+2. Безопасность и изоляция
+chroot /var/lib/haproxy — изолирует процесс в пустой директории /var/lib/haproxy. Если злоумышленник найдет уязвимость в HAProxy, он не сможет выйти за пределы этой папки и получить доступ к остальной файловой системе сервера.
+user haproxy и group haproxy — после запуска и привязки к портам HAProxy сбрасывает права root и работает от имени непривилегированного системного пользователя haproxy.
+3. Управление процессом и Runtime API
+stats socket /run/haproxy/admin.sock mode 660 level admin expose-fd listeners — создает локальный UNIX-сокет для управления HAProxy «на лету» без перезапуска (например, через утилиту socat):
+mode 660 — разрешает чтение и запись в сокет только владельцу (haproxy) и его группе.
+level admin — дает полные права через этот сокет (можно вручную вывести ноду из балансировки, поменять веса серверов или посмотреть детальную статистику).
+expose-fd listeners — позволяет передавать открытые сетевые сокеты (слушающие порты) от старого процесса к новому при бесшовной перезагрузке конфига (reload), чтобы ни один клиентский запрос не оборвался.
+stats timeout 30s — закрывает подключение к административному сокету, если оттуда не поступает команд в течение 30 секунд.
+daemon — запускает HAProxy в фоновом режиме как системную службу (демон).
+Если нужно, можем разобрать:
+Как настроить rsyslog, чтобы логи из local0 и local1 писались в отдельные файлы (/var/log/haproxy.log)
+Примеры полезных команд для работы с admin.sock (например, как вручную перевести ноду в режим drain или maint перед техработами)
+
+
+
+
+можно вручную вывести ноду из балансировки, поменять веса серверов или посмотреть детальную статистику - как это сделать,         Как настроить rsyslog, чтобы логи из local0 и local1 писались в отдельные файлы (/var/log/haproxy.log)            ,                 Примеры полезных команд для работы с admin.sock (например, как вручную перевести ноду в режим drain или maint перед техработами)
+Управлять HAProxy «на лету» без перезапуска можно через утилиту socat, отправляя команды напрямую в сокет /run/haproxy/admin.sock, а логи легко разделяются на файлы через создание одного конфигурационного файла в /etc/rsyslog.d/.
+1. Управление через admin.sock (Runtime API)
+Для отправки команд потребуется пакет socat (устанавливается через apt install socat или yum install socat). Команды нужно выполнять от root или пользователя из группы haproxy.
+Вывод ноды из балансировки (перед техработами)
+У серверов в HAProxy есть 3 основных состояния:
+ready — обычный рабочий режим.
+drain — «мягкий» вывод: новые подключения на ноду больше не отправляются, но старые сессии продолжают спокойно дорабатывать. Идеально перед плановым перезапуском реплики.
+maint — жесткое отключение: нода полностью выводится из пула, проверки здоровья (health checks) для нее останавливаются.
+bash
+# Мягко вывести реплику pg2 из пула чтения (новые запросы не идут, старые живут)
+echo "set server bk_postgres_replicas/pg2 state drain" | sudo socat stdio /run/haproxy/admin.sock
+
+# Полностью отключить pg2 на время обслуживания
+echo "set server bk_postgres_replicas/pg2 state maint" | sudo socat stdio /run/haproxy/admin.sock
+
+# Вернуть pg2 обратно в работу после техработ
+echo "set server bk_postgres_replicas/pg2 state ready" | sudo socat stdio /run/haproxy/admin.sock
+ 
+Изменение весов серверов «на лету»
+Если одна реплика мощнее других (или, наоборот, находится под временной нагрузкой от бэкапа), можно изменить долю трафика, которая на нее идет:
+bash
+# Уменьшить вес реплики pg2 до 50% (по умолчанию у всех серверов вес 100)
+echo "set server bk_postgres_replicas/pg2 weight 50" | sudo socat stdio /run/haproxy/admin.sock
+
+# Проверить текущий вес и состояние сервера
+echo "get weight bk_postgres_replicas/pg2" | sudo socat stdio /run/haproxy/admin.sock
+ 
+Просмотр детальной статистики и ошибок
+bash
+# Вывести таблицу состояния всех фронтендов, бэкендов и серверов (в формате CSV)
+echo "show stat" | sudo socat stdio /run/haproxy/admin.sock | cut -d',' -f1,2,18,19,34 | column -t -s','
+
+# Посмотреть общую сводку по процессу (аптайм, текущие соединения, лимиты)
+echo "show info" | sudo socat stdio /run/haproxy/admin.sock
+
+# Посмотреть последние зафиксированные ошибки протокола или конфига
+echo "show errors" | sudo socat stdio /run/haproxy/admin.sock
+ 
+2. Настройка rsyslog для записи логов в отдельные файлы
+По умолчанию HAProxy шлет логи в rsyslog, но тот не знает, куда класть категории local0 и local1, из-за чего они часто попадают в общий /var/log/syslog или теряются.
+Шаг 1. Создайте отдельный конфиг для rsyslog
+Создайте файл /etc/rsyslog.d/49-haproxy.conf:
+bash
+sudo nano /etc/rsyslog.d/49-haproxy.conf
+ 
+Вставьте в него следующие правила:
+text
+# Создаем UNIX-сокет внутри chroot-директории HAProxy (критично при включенном chroot!)
+$AddUnixListenSocket /var/lib/haproxy/dev/log
+
+# Все логи (включая подключения клиентов) из local0 пишем в общий файл
+local0.* -/var/log/haproxy.log
+
+# Важные системные события (уровень notice и выше) из local1 дублируем в отдельный файл
+local1.notice -/var/log/haproxy-admin.log
+
+# Останавливаем дальнейшую обработку этих логов, чтобы они не дублировались в /var/log/syslog
+& stop
+ 
+(Знак - перед путем /var/log/... включает буферизацию записи на диск, чтобы логирование не тормозило работу HAProxy при высокой нагрузке).
+Шаг 2. Создайте директорию для сокета и перезапустите службы
+Так как в секции global включен chroot /var/lib/haproxy, процесс HAProxy не видит системный /dev/log, поэтому rsyslog создает для него сокет внутри папки chroot:
+bash
+# Создаем папку dev внутри chroot-окружения HAProxy
+sudo mkdir -p /var/lib/haproxy/dev
+
+# Перезапускаем rsyslog и haproxy
+sudo systemctl restart rsyslog
+sudo systemctl restart haproxy
+ 
+Шаг 3. Настройте ротацию логов (logrotate)
+Чтобы лог-файлы не забили весь диск, проверьте наличие файла /etc/logrotate.d/haproxy (обычно он создается при установке пакета, но лучше убедиться):
+text
+/var/log/haproxy*.log {
+    daily
+    rotate 14
+    missingok
+    notifempty
+    compress
+    delaycompress
+    postrotate
+        /usr/lib/rsyslog/rsyslog-rotate
+    endscript
+}
+ 
+
+
+
+Как включить расширенное логирование PostgreSQL-сессий (чтобы в логах HAProxy видеть, сколько длилась сессия, сколько байт передано и по какой причине она закрылась)
+Как настроить интерактивный режим в admin.sock, чтобы не вводить echo ... | socat перед каждой командой
+Включить расширенное логирование TCP-сессий в HAProxy можно через директиву option tcplog (которая уже даёт всю статистику по времени, байтам и причинам обрыва) или через кастомный log-format, а войти в интерактивный режим admin.sock можно одной командой с ключом readline.
+1. Расширенное логирование PostgreSQL-сессий
+В вашем конфиге уже включена директива option tcplog в секции defaults. Она автоматически записывает в лог подробную сводку по каждому закрытому соединению с PostgreSQL.
+Что уже пишется в /var/log/haproxy.log благодаря option tcplog:
+Пример строки лога:
+Dec 16 12:30:05 lb1 haproxy[1234]: 10.0.0.50:54122 [16/Dec/2026:12:25:00.123] ft_postgres_primary bk_postgres_primary/pg1 0/0/305000 1450200 -- 15/15/14/0/0 0/0
+10.0.0.50:54122 — IP-адрес и порт приложения (клиента).
+ft_postgres_primary -> bk_postgres_primary/pg1 — через какой порт зашёл клиент и на какую ноду БД попал.
+0/0/305000 (Тайминги в миллисекундах):
+0 — время ожидания в очереди HAProxy.
+0 — время установки TCP-соединения с нодой PostgreSQL.
+305000 — общая длительность сессии (здесь 305 секунд).
+1450200 — сколько байт передано от сервера клиенту.
+-- (Флаги завершения сессии — самый важный блок для диагностики):
+-- — нормальное завершение (клиент сам закрыл соединение).
+cD — соединение оборвано по таймауту клиента (timeout client).
+sD — соединение оборвано по таймауту сервера (timeout server).
+SC — сервер PostgreSQL сам оборвал соединение (например, при падении или перезагрузке).
+SD — соединение принудительно убито правилом on-marked-down shutdown-sessions при смене лидера.
+Как сделать логи ещё более читаемыми (кастомный log-format)
+Если стандартный формат tcplog кажется сложным для чтения глазами, добавьте в секцию defaults (вместо option tcplog) свой шаблон с подписями полей:
+
+defaults
+    log     global
+    mode    tcp
+    # Включаем подробный формат логов с явными подписями
+    log-format "client=%ci:%cp frontend=%ft backend=%b/%s duration=%Tt_ms bytes_to_client=%B bytes_to_db=%U status=%ts"
+ 
+Переменные: %B — байты от БД к клиенту, %U — байты от клиента к БД (объём запросов), %Tt — общее время сессии в мс, %ts — причина закрытия сессии.
+(Важно: в режиме mode tcp HAProxy видит только зашифрованный или бинарный поток байт и не парсит сам текст SQL-запросов — для логирования конкретных SQL-запросов используется log_min_duration_statement в самом PostgreSQL).
+2. Интерактивный режим в admin.sock
+Чтобы не писать каждый раз echo "..." | sudo socat ..., можно открыть полноценную интерактивную консоль HAProxy с поддержкой истории команд и стрелок клавиатуры.
+Шаг 1. Запустите интерактивную сессию socat
+Выполните в терминале:
+bash
+sudo socat readline /run/haproxy/admin.sock
+ 
+(Параметр readline включает удобное редактирование строки и навигацию стрелками вверх/вниз по истории команд).
+Шаг 2. Переведите консоль в постоянный режим (prompt)
+По умолчанию сокет закрывается сразу после выполнения одной команды. Чтобы этого не происходило, первой командой внутри сессии введите prompt:
+             
+> prompt
+> show info
+> set server bk_postgres_replicas/pg2 state drain
+> show stat
+> quit
+ 
+Шаг 3. Создайте короткий алиас (по желанию)
+Чтобы заходить в консоль HAProxy одной короткой командой hap-cli, добавьте алиас в ваш ~/.bashrc:
+
+echo "alias hap-cli='sudo socat readline /run/haproxy/admin.sock'" >> ~/.bashrc
+source ~/.bashrc
+ 
+Теперь достаточно набрать в терминале hap-cli, ввести prompt и управлять кластером как в обычной консоли БД.
+Если нужно, я могу показать:
+Как настроить алертинг или мониторинг в Prometheus/Grafana через встроенный экспортер HAProxy (без сторонних утилит)
+Как организовать плавающий IP (VIP) через Keepalived, чтобы сам HAProxy не был единой точкой отказа
+
+
+
+
+Как настроить алертинг или мониторинг в Prometheus/Grafana через встроенный экспортер HAProxy (без сторонних утилит),                                                                                          Как организовать плавающий IP (VIP) через Keepalived, чтобы сам HAProxy не был единой точкой отказа
+Начиная с версии 2.0, HAProxy имеет встроенный Prometheus-экспортер (подключается одной строкой в конфиге без установки сторонних пакетов), а отказоустойчивость самого балансировщика обеспечивается связкой из двух серверов с Keepalived и плавающим виртуальным IP-адресом (VIP).
+1. Встроенный мониторинг и алертинг (Prometheus + Grafana)
+Встроенный экспортер отдаёт метрики в формате Prometheus по HTTP на отдельном порту (например, 8405).
+Шаг 1. Включите эндпоинт метрик в haproxy.cfg
+Добавьте в конец вашего /etc/haproxy/haproxy.cfg следующую секцию:
+haproxy
+# ==============================================================================
+# 4. ВСТРОЕННЫЙ PROMETHEUS EXPORTER (Порт 8405)
+# ==============================================================================
+frontend prometheus
+    bind *:8405
+    mode http
+    http-request use-service prometheus-exporter if { path /metrics }
+    no log
+ 
+(Директива no log отключает запись запросов от Prometheus в общий лог, чтобы не засорять /var/log/haproxy.log каждые 15 секунд).
+Перезагрузите конфиг без разрыва соединений:
+bash
+sudo systemctl reload haproxy
+ 
+Проверьте работу: curl http://localhost:8405/metrics.
+Шаг 2. Добавьте таргет в prometheus.yml
+На сервере Prometheus добавьте задачу сбора метрик:
+yaml
+scrape_configs:
+  - job_name: 'haproxy_postgres'
+    scrape_interval: 15s
+    static_configs:
+      - targets: ['10.0.0.10:8405', '10.0.0.11:8405'] # IP ваших серверов HAProxy
+ 
+Шаг 3. Дашборд в Grafana и ключевые алерты
+Готовый дашборд для Grafana: импортируйте официальный дашборд по ID 12693 (HAProxy 2 Full) — он сразу подхватит метрики встроенного экспортера и покажет статусы фронтендов, бэкендов, сессии и трафик.
+Важные правила алертинга (PromQL) для связки с Patroni:
+Нет доступного мастера (критично — запись остановлена):
+haproxy_backend_active_servers{proxy="bk_postgres_primary"} == 0
+Не осталось живых реплик (чтение переключилось на мастер):
+haproxy_backend_active_servers{proxy="bk_postgres_replicas"} == 0
+Резкий рост разорванных сессий или ошибок подключения:
+rate(haproxy_backend_connection_errors_total[5m]) > 0
+2. Отказоустойчивость HAProxy через Keepalived (VIP)
+Чтобы при падении одного сервера с HAProxy кластер оставался доступен, поднимают два узла HAProxy (lb1 и lb2) и настраивают между ними протокол VRRP через keepalived. Приложения подключаются не к реальным IP балансировщиков, а к общему плавающему IP (VIP), например 10.0.0.100.
+Шаг 1. Настройка ядра Linux (на ОБОИХ серверах HAProxy)
+Разрешите процессам привязываться к IP-адресу, которого в данный момент может не быть на сетевом интерфейсе (пока сервер в режиме BACKUP):
+bash
+echo "net.ipv4.ip_nonlocal_bind = 1" | sudo tee /etc/sysctl.d/99-haproxy-vip.conf
+sudo sysctl -p /etc/sysctl.d/99-haproxy-vip.conf
+ 
+Шаг 2. Установка Keepalived (на ОБОИХ серверах)
+bash
+sudo apt update && sudo apt install -y keepalived
+ 
+Шаг 3. Конфигурация Keepalived на основном узле (lb1 — MASTER)
+Узнайте имя вашего сетевого интерфейса (ip -br a, например eth0 или ens18) и создайте файл /etc/keepalived/keepalived.conf:
+text
+global_defs {
+    router_id LVS_HAPROXY_1
+    script_user root
+    enable_script_security
+}
+
+# Скрипт проверки: жив ли сам процесс HAProxy
+vrrp_script chk_haproxy {
+    script "/usr/bin/killall -0 haproxy"
+    interval 2
+    weight 2
+}
+
+vrrp_instance VI_POSTGRES {
+    state MASTER
+    interface eth0              # Замените на ваш сетевой интерфейс!
+    virtual_router_id 51        # Уникальный ID группы (1-255), одинаковый на обоих серверах
+    priority 101                # Приоритет выше, чем на BACKUP
+    advert_int 1
+
+    authentication {
+        auth_type PASS
+        auth_pass SecretVrrp1!  # Одинаковый пароль (до 8 символов) на обоих серверах
+    }
+
+    virtual_ipaddress {
+        10.0.0.100/24           # Ваш плавающий VIP-адрес
+    }
+
+    track_script {
+        chk_haproxy
+    }
+}
+ 
+Шаг 4. Конфигурация Keepalived на резервном узле (lb2 — BACKUP)
+Создайте такой же файл /etc/keepalived/keepalived.conf на втором сервере, изменив только router_id, state и priority:
+text
+global_defs {
+    router_id LVS_HAPROXY_2
+    script_user root
+    enable_script_security
+}
+
+vrrp_script chk_haproxy {
+    script "/usr/bin/killall -0 haproxy"
+    interval 2
+    weight 2
+}
+
+vrrp_instance VI_POSTGRES {
+    state BACKUP
+    interface eth0              # Замените на ваш сетевой интерфейс!
+    virtual_router_id 51
+    priority 100                # Приоритет ниже, чем на MASTER
+    advert_int 1
+
+    authentication {
+        auth_type PASS
+        auth_pass SecretVrrp1!
+    }
+
+    virtual_ipaddress {
+        10.0.0.100/24
+    }
+
+    track_script {
+        chk_haproxy
+    }
+}
+ 
+Шаг 5. Запуск и проверка переключения
+Запустите службу на обоих узлах:
+   
+sudo systemctl enable --now keepalived
+ 
+Как проверить: на lb1 выполните ip a show eth0 — вы увидите назначенный дополнительный адрес 10.0.0.100. На lb2 его не будет.
+Тест отказа: остановите HAProxy на первом узле (sudo systemctl stop haproxy). Через 2–3 секунды скрипт chk_haproxy зафиксирует сбой, понизит приоритет lb1, и адрес 10.0.0.100 автоматически «переедет» на lb2. Клиенты приложения подключаются к 10.0.0.100:5000 (запись) и 10.0.0.100:5001 (чтение).
+Если планируете развёртывать это в облаке (AWS, GCP, Yandex Cloud, Selectel и др.), учтите важный нюанс: классический VRRP (multicast) в облачных виртуальных сетях обычно заблокирован, и для VIP там используется unicast_peer или облачный API. Если нужно — напишу пример конфига Keepalived в режиме Unicast для облака.
+
+
+
+
+напиши здесь готовые конфиги хапрокси , кипалайв, прометеуса,  и все системные изменения по отдельности, напиши все по порядку
+Ниже собрана полная пошаговая инструкция с готовыми продакшен-конфигами для развёртывания отказоустойчивого кластера балансировки PostgreSQL/Patroni (HAProxy + Keepalived + Rsyslog + Prometheus).
+Для примера в конфигах используется следующая сетевая схема (замените IP и имя интерфейса eth0 на свои):
+Плавающий VIP-адрес (точка входа для приложений): 10.0.0.100
+Узлы балансировщиков (HAProxy + Keepalived): lb1 (10.0.0.10) и lb2 (10.0.0.11)
+Узлы БД (PostgreSQL + Patroni): pg1 (10.0.0.1), pg2 (10.0.0.2), pg3 (10.0.0.3)
+Этап 1. Системные изменения на узлах балансировщиков (lb1 и lb2)
+Выполните эти шаги на обоих серверах HAProxy.
+1.1. Установка пакетов
+
+sudo apt update
+sudo apt install -y haproxy keepalived socat rsyslog psmisc
+ 
+(Пакет psmisc нужен для работы команды killall в проверке Keepalived).
+1.2. Разрешение привязки к плавающему IP (ip_nonlocal_bind)
+bash
+echo "net.ipv4.ip_nonlocal_bind = 1" | sudo tee /etc/sysctl.d/99-haproxy-vip.conf
+sudo sysctl -p /etc/sysctl.d/99-haproxy-vip.conf
+ 
+1.3. Создание директории для сокета логов внутри chroot
+bash
+sudo mkdir -p /var/lib/haproxy/dev
+ 
+Этап 2. Настройка Rsyslog на узлах lb1 и lb2
+Чтобы логи HAProxy не терялись из-за chroot и не засоряли общий /var/log/syslog, создайте отдельный конфиг на обоих серверах.
+Файл: /etc/rsyslog.d/49-haproxy.conf
+text
+# Создаем UNIX-сокет внутри chroot-окружения HAProxy
+$AddUnixListenSocket /var/lib/haproxy/dev/log
+
+# Все сессии и запросы (local0) пишем в основной лог с буферизацией (-)
+local0.* -/var/log/haproxy.log
+
+# Важные системные события (падение/поднятие нод БД, перезапуски) в отдельный файл
+local1.notice -/var/log/haproxy-admin.log
+
+# Прекращаем дальнейшую обработку, чтобы не дублировать в /var/log/syslog
+& stop
+ 
+Этап 3. Конфигурация HAProxy на узлах lb1 и lb2
+Конфигурация полностью идентична на обоих серверах. Она включает:
+Порт 5000 — запись (только Primary).
+Порт 5001 — чтение (только Replicas с lag <= 16MB, с автоматическим фолбэком на Primary при падении всех реплик).
+Порт 7000 — веб-статистика.
+Порт 8405 — встроенный экспортер метрик для Prometheus.
+Файл: /etc/haproxy/haproxy.cfg
+haproxy
+global
+    log /dev/log local0
+    log /dev/log local1 notice
+    chroot /var/lib/haproxy
+    stats socket /run/haproxy/admin.sock mode 660 level admin expose-fd listeners
+    stats timeout 30s
+    user haproxy
+    group haproxy
+    daemon
+    maxconn 10000
+
+defaults
+    log     global
+    mode    tcp
+    option  tcplog
+    option  dontlognull
+    retries 3
+
+    # Долгие таймауты под специфику пулов соединений БД
+    timeout connect 5s
+    timeout client  1h
+    timeout server  1h
+    timeout check   2s
+
+# ==============================================================================
+# 1. ВЕБ-ИНТЕРФЕЙС СТАТИСТИКИ (http://VIP:7000/stats)
+# ==============================================================================
+listen stats
+    bind *:7000
+    mode http
+    stats enable
+    stats uri /stats
+    stats refresh 5s
+    stats auth admin:ChangeThisStrongPassword123!
+    no log
+
+# ==============================================================================
+# 2. ТОЧКА ВХОДА ДЛЯ ЗАПИСИ (Primary / Master) -> Порт 5000
+# ==============================================================================
+frontend ft_postgres_primary
+    bind *:5000
+    maxconn 5000
+    default_backend bk_postgres_primary
+
+backend bk_postgres_primary
+    option httpchk
+    http-check send meth GET uri /primary
+    http-check expect status 200
+
+    default-server inter 2s fall 2 rise 2 on-marked-down shutdown-sessions maxconn 1000
+    server pg1 10.0.0.1:5432 check port 8008
+    server pg2 10.0.0.2:5432 check port 8008
+    server pg3 10.0.0.3:5432 check port 8008
+
+# ==============================================================================
+# 3. ТОЧКА ВХОДА ДЛЯ ЧТЕНИЯ (Replicas + Fallback на Master) -> Порт 5001
+# ==============================================================================
+frontend ft_postgres_replicas
+    bind *:5001
+    maxconn 5000
+
+    # Если живых реплик 0 — переключаем чтение на мастер
+    acl no_replicas nbsrv(bk_postgres_replicas) lt 1
+    use_backend bk_postgres_primary if no_replicas
+
+    default_backend bk_postgres_replicas
+
+backend bk_postgres_replicas
+    balance leastconn
+
+    option httpchk
+    # Проверка реплики с учетом отставания WAL не более 16 МБ
+    http-check send meth GET uri /replica?lag=16MB
+    http-check expect status 200
+
+    default-server inter 2s fall 2 rise 2 on-marked-down shutdown-sessions maxconn 1000
+    server pg1 10.0.0.1:5432 check port 8008
+    server pg2 10.0.0.2:5432 check port 8008
+    server pg3 10.0.0.3:5432 check port 8008
+
+# ==============================================================================
+# 4. ВСТРОЕННЫЙ PROMETHEUS EXPORTER -> Порт 8405
+# ==============================================================================
+frontend prometheus
+    bind *:8405
+    mode http
+    http-request use-service prometheus-exporter if { path /metrics }
+    no log
+ 
+Этап 4. Конфигурация Keepalived (различается на lb1 и lb2)
+Замените eth0 на реальное имя сетевого интерфейса на ваших серверах (проверить через ip -br a).
+4.1. На основном сервере lb1 (MASTER)
+Файл: /etc/keepalived/keepalived.conf
+text
+global_defs {
+    router_id LVS_HAPROXY_1
+    script_user root
+    enable_script_security
+}
+
+vrrp_script chk_haproxy {
+    script "/usr/bin/killall -0 haproxy"
+    interval 2
+    weight 2
+}
+
+vrrp_instance VI_POSTGRES {
+    state MASTER
+    interface eth0
+    virtual_router_id 51
+    priority 101
+    advert_int 1
+
+    authentication {
+        auth_type PASS
+        auth_pass VrrpPass1
+    }
+
+    virtual_ipaddress {
+        10.0.0.100/24
+    }
+
+    track_script {
+        chk_haproxy
+    }
+}
+ 
+4.2. На резервном сервере lb2 (BACKUP)
+Файл: /etc/keepalived/keepalived.conf
+text
+global_defs {
+    router_id LVS_HAPROXY_2
+    script_user root
+    enable_script_security
+}
+
+vrrp_script chk_haproxy {
+    script "/usr/bin/killall -0 haproxy"
+    interval 2
+    weight 2
+}
+
+vrrp_instance VI_POSTGRES {
+    state BACKUP
+    interface eth0
+    virtual_router_id 51
+    priority 100
+    advert_int 1
+
+    authentication {
+        auth_type PASS
+        auth_pass VrrpPass1
+    }
+
+    virtual_ipaddress {
+        10.0.0.100/24
+    }
+
+    track_script {
+        chk_haproxy
+    }
+}
+ 
+Этап 5. Запуск и проверка служб на lb1 и lb2
+Выполните на обоих серверах:
+bash
+# Проверяем синтаксис конфига HAProxy
+sudo haproxy -c -f /etc/haproxy/haproxy.cfg
+
+# Перезапускаем rsyslog и запускаем HAProxy + Keepalived
+sudo systemctl restart rsyslog
+sudo systemctl enable --now haproxy
+sudo systemctl enable --now keepalived
+ 
+Проверка работоспособности:
+На lb1 выполните ip a show eth0 — должен отображаться IP 10.0.0.100.
+Откройте в браузере http://10.0.0 — убедитесь, что в bk_postgres_primary зелёным (UP) горит только мастер, а в bk_postgres_replicas — только реплики.
+Этап 6. Настройка Prometheus и правил алертинга (на сервере мониторинга)
+6.1. Сбор метрик в prometheus.yml
+Добавьте оба узла HAProxy в секцию scrape_configs:
+yaml
+scrape_configs:
+  - job_name: 'haproxy_postgres'
+    scrape_interval: 15s
+    static_configs:
+      - targets: ['10.0.0.10:8405', '10.0.0.11:8405']
+ 
+6.2. Правила алертов (haproxy_postgres_alerts.yml)
+Подключите этот файл в директиве rule_files вашего prometheus.yml:
+yaml
+groups:
+  - name: haproxy_postgres_alerts
+    rules:
+      # 1. Критический алерт: нет ни одного активного мастера (запись в БД недоступна)
+      - alert: PostgresPrimaryDown
+        expr: haproxy_backend_active_servers{proxy="bk_postgres_primary"} == 0
+        for: 10s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Нет доступного Primary-сервера PostgreSQL"
+          description: "HAProxy {{ $labels.instance }} не видит ни одной активной ноды в пуле bk_postgres_primary."
+
+      # 2. Предупреждение: все реплики упали или отстали по lag (чтение переведено на мастер)
+      - alert: PostgresAllReplicasDownOrLagging
+        expr: haproxy_backend_active_servers{proxy="bk_postgres_replicas"} == 0
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "Все реплики PostgreSQL недоступны или отстают по репликации"
+          description: "Пул bk_postgres_replicas пуст на {{ $labels.instance }}. Читающий трафик перенаправлен на Primary."
+
+      # 3. Упал один из узлов HAProxy
+      - alert: HAProxyExporterDown
+        expr: up{job="haproxy_postgres"} == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Узел HAProxy недоступен ({{ $labels.instance }})"
+          description: "Prometheus не может опросить метрики HAProxy на {{ $labels.instance }}."
+ 
+После сохранения конфигов перезагрузите Prometheus:
+bash
+sudo systemctl reload prometheus
+ 
+Если потребуется, уточните, пожалуйста:
+Разворачивается ли эта связка на обычных серверах/локальной сети или в публичном облаке (в облаках вместо multicast в Keepalived потребуется добавить блок unicast_peer)?
+Нужны ли настройки файрвола (ufw / iptables) для ограничения доступа к портам статистики 7000 и метрик 8405?
+
+
+
+
+напиши здесь готовые конфиги хапрокси , кипалайв, прометеуса,  и все системные изменения по отдельности, напиши все по порядку, в конфигах приведи обьяснения к каждой строке и как ими управлять отключать включать
+Ниже представлена полная пошаговая инструкция по развёртыванию отказоустойчивого кластера балансировки (HAProxy + Keepalived + Rsyslog + Prometheus) с подробными комментариями к каждой строке конфигураций и шпаргалкой по управлению службами.
+Используемая в примерах топология (замените IP и имя интерфейса eth0 на ваши):
+Плавающий VIP-адрес (единая точка входа для приложений): 10.0.0.100
+Балансировщики: lb1 (10.0.0.10) и lb2 (10.0.0.11)
+Серверы БД (PostgreSQL + Patroni): pg1 (10.0.0.1), pg2 (10.0.0.2), pg3 (10.0.0.3)
+Этап 1. Системные изменения на узлах балансировщиков (lb1 и lb2)
+Выполните эти команды на обоих серверах балансировки.
+1.1. Установка необходимых пакетов
+bash
+sudo apt update
+sudo apt install -y haproxy keepalived socat rsyslog psmisc
+ 
+haproxy — сам балансировщик.
+keepalived — служба для управления плавающим IP (VRRP).
+socat — утилита для отправки команд в административный сокет HAProxy.
+rsyslog — системный журнал для записи логов HAProxy в отдельные файлы.
+psmisc — содержит команду killall, которая нужна для проверки работы HAProxy из Keepalived.
+1.2. Настройка ядра Linux (ip_nonlocal_bind)
+Разрешаем процессам привязываться к IP-адресу 10.0.0.100, даже если в данный момент этот адрес физически висит на соседнем сервере:
+bash
+echo "net.ipv4.ip_nonlocal_bind = 1" | sudo tee /etc/sysctl.d/99-haproxy-vip.conf
+sudo sysctl -p /etc/sysctl.d/99-haproxy-vip.conf
+ 
+1.3. Создание папки для сокета логов
+Так как HAProxy работает в изолированной папке /var/lib/haproxy (chroot), ему нужен внутренний сокет для передачи логов в rsyslog:
+bash
+sudo mkdir -p /var/lib/haproxy/dev
+ 
+Этап 2. Конфигурация Rsyslog (lb1 и lb2)
+Создайте файл /etc/rsyslog.d/49-haproxy.conf на обоих серверах:
+text
+# Создает UNIX-сокет внутри изолированной директории (chroot) HAProxy
+$AddUnixListenSocket /var/lib/haproxy/dev/log
+
+# Перенаправляет все логи из канала local0 (клиентские сессии) в файл haproxy.log.
+# Знак "-" перед путем включает буферизацию, чтобы запись на диск не тормозила сеть.
+local0.* -/var/log/haproxy.log
+
+# Перенаправляет важные события из канала local1 (уровень notice и выше: падение/поднятие нод) в отдельный файл.
+local1.notice -/var/log/haproxy-admin.log
+
+# Останавливает дальнейшую обработку этих сообщений, чтобы они не дублировались в общий /var/log/syslog.
+& stop
+ 
+Этап 3. Конфигурация HAProxy (lb1 и lb2)
+Конфиг полностью идентичен на обоих серверах. Создайте или замените содержимое файла /etc/haproxy/haproxy.cfg:
+haproxy
+# ==============================================================================
+# СЕКЦИЯ GLOBAL: Системные настройки самого процесса HAProxy
+# ==============================================================================
+global
+    # Отправлять все логи (подключения, ошибки) в rsyslog в категорию local0
+    log /dev/log local0
+    # Отправлять только важные системные события (старт, падение нод) в категорию local1
+    log /dev/log local1 notice
+    # Изолировать процесс в пустой папке для безопасности (защита от взлома)
+    chroot /var/lib/haproxy
+    # Создать сокет для управления без перезапуска. mode 660 — доступ группе, level admin — полные права,
+    # expose-fd listeners — передача открытых портов при бесшовном reload без разрыва соединений
+    stats socket /run/haproxy/admin.sock mode 660 level admin expose-fd listeners
+    # Закрывать подключение к сокету управления через 30 секунд бездействия
+    stats timeout 30s
+    # Сбросить права root после запуска и работать от непривилегированного пользователя haproxy
+    user haproxy
+    group haproxy
+    # Запустить процесс в фоновом режиме (как системную службу)
+    daemon
+    # Максимальное количество одновременных TCP-соединений на весь процесс HAProxy
+    maxconn 10000
+
+# ==============================================================================
+# СЕКЦИЯ DEFAULTS: Настройки по умолчанию для всех фронтендов и бэкендов
+# ==============================================================================
+defaults
+    # Наследовать настройки логирования из секции global
+    log     global
+    # Работать на уровне TCP (балансировка сырого трафика без разбора HTTP-заголовков)
+    mode    tcp
+    # Включить расширенный формат логов (пишет длительность сессии, байты и причину обрыва)
+    option  tcplog
+    # Не записывать в лог пустые проверки портов (без передачи данных) от систем мониторинга
+    option  dontlognull
+    # Количество попыток переподключения к ноде БД при сбое установки соединения
+    retries 3
+
+    # Максимальное время ожидания TCP-подключения к ноде PostgreSQL
+    timeout connect 5s
+    # Максимальное время простоя клиента (должно быть большим, чтобы не рвать пулы коннектов)
+    timeout client  1h
+    # Максимальное время ожидания ответа от PostgreSQL (защита от обрыва долгих запросов)
+    timeout server  1h
+    # Максимальное время ожидания ответа от REST API Patroni при проверке здоровья
+    timeout check   2s
+
+# ==============================================================================
+# СЕКЦИЯ STATS: Веб-интерфейс статистики (http://10.0.0)
+# ==============================================================================
+listen stats
+    # Слушать порт 7000 на всех сетевых интерфейсах
+    bind *:7000
+    # Для веб-интерфейса переключиться в режим HTTP
+    mode http
+    # Включить страницу статистики
+    stats enable
+    # Указать URL-путь, по которому откроется панель
+    stats uri /stats
+    # Автоматически обновлять страницу в браузере каждые 5 секунд
+    stats refresh 5s
+    # Логин и пароль для входа на страницу статистики (обязательно смените!)
+    stats auth admin:ChangeThisStrongPassword123!
+    # Не писать в лог заходы на страницу статистики
+    no log
+
+# ==============================================================================
+# ТОЧКА ВХОДА 1: Запись и критичное чтение (Primary / Master) -> Порт 5000
+# ==============================================================================
+frontend ft_postgres_primary
+    # Принимать клиентские подключения на порт 5000
+    bind *:5000
+    # Лимит одновременных подключений на этот порт
+    maxconn 5000
+    # Перенаправлять весь трафик в пул мастеров
+    default_backend bk_postgres_primary
+
+backend bk_postgres_primary
+    # Включить проверку здоровья серверов по протоколу HTTP
+    option httpchk
+    # Отправлять GET-запрос на эндпоинт /primary (Patroni отвечает 200 OK только на лидере)
+    http-check send meth GET uri /primary
+    # Считать сервер живым (UP) только если он вернул HTTP-статус 200
+    http-check expect status 200
+
+    # Настройки по умолчанию для всех серверов в этом пуле:
+    # inter 2s — проверять каждые 2 секунды; fall 2 — признать мертвым после 2 неудач;
+    # rise 2 — вернуть в строй после 2 успешных проверок;
+    # on-marked-down shutdown-sessions — мгновенно разорвать старые сессии при падении лидера;
+    # maxconn 1000 — не отправлять больше 1000 соединений на одну ноду БД.
+    default-server inter 2s fall 2 rise 2 on-marked-down shutdown-sessions maxconn 1000
+    # Список всех узлов кластера: адрес:порт_БД check (включить проверку) port 8008 (порт API Patroni)
+    server pg1 10.0.0.1:5432 check port 8008
+    server pg2 10.0.0.2:5432 check port 8008
+    server pg3 10.0.0.3:5432 check port 8008
+
+# ==============================================================================
+# ТОЧКА ВХОДА 2: Только чтение (Replicas + Fallback на Master) -> Порт 5001
+# ==============================================================================
+frontend ft_postgres_replicas
+    # Принимать читающие подключения на порт 5001
+    bind *:5001
+    # Лимит одновременных подключений на этот порт
+    maxconn 5000
+
+    # Правило (ACL): проверяет, что количество живых серверов в пуле реплик меньше 1 (то есть 0)
+    acl no_replicas nbsrv(bk_postgres_replicas) lt 1
+    # Если живых реплик не осталось — перенаправить чтение на мастер, чтобы приложение не упало
+    use_backend bk_postgres_primary if no_replicas
+
+    # В штатном режиме отправлять трафик в пул реплик
+    default_backend bk_postgres_replicas
+
+backend bk_postgres_replicas
+    # Алгоритм балансировки: отправлять новый запрос на ноду с наименьшим числом активных сессий
+    balance leastconn
+
+    # Включить HTTP-проверку здоровья
+    option httpchk
+    # Спрашивать у Patroni /replica с параметром lag=16MB (вернет 200 OK только если отставание <= 16 МБ)
+    http-check send meth GET uri /replica?lag=16MB
+    # Считать реплику готовой к работе только при ответе 200 OK
+    http-check expect status 200
+
+    # Аналогичные параметры проверок и принудительного сброса сессий при отставании/падении реплики
+    default-server inter 2s fall 2 rise 2 on-marked-down shutdown-sessions maxconn 1000
+    server pg1 10.0.0.1:5432 check port 8008
+    server pg2 10.0.0.2:5432 check port 8008
+    server pg3 10.0.0.3:5432 check port 8008
+
+# ==============================================================================
+# СЕКЦИЯ PROMETHEUS: Встроенный экспортер метрик -> Порт 8405
+# ==============================================================================
+frontend prometheus
+    # Слушать порт 8405 для сбора метрик сервером Prometheus
+    bind *:8405
+    # Использовать режим HTTP
+    mode http
+    # Отдавать метрики встроенным модулем при обращении по пути /metrics
+    http-request use-service prometheus-exporter if { path /metrics }
+    # Не засорять лог-файл регулярными запросами от Prometheus
+    no log
+ 
+Этап 4. Конфигурация Keepalived (различается на lb1 и lb2)
+Предварительно узнайте имя сетевого интерфейса командой ip -br a (в примере ниже используется eth0).
+4.1. На основном сервере lb1 (MASTER)
+Файл: /etc/keepalived/keepalived.conf
+text
+# Глобальные настройки Keepalived
+global_defs {
+    # Уникальное имя этого узла в логах и VRRP-пакетах
+    router_id LVS_HAPROXY_1
+    # Пользователь, от имени которого запускаются скрипты проверки
+    script_user root
+    # Включить строгую проверку прав на скрипты (требование безопасности)
+    enable_script_security
+}
+
+# Описание скрипта проверки состояния HAProxy
+vrrp_script chk_haproxy {
+    # Команда проверяет, запущен ли хотя бы один процесс haproxy (код 0 = жив)
+    script "/usr/bin/killall -0 haproxy"
+    # Запускать проверку каждые 2 секунды
+    interval 2
+    # Если скрипт успешен, добавлять +2 к приоритету этого узла (при падении HAProxy приоритет упадет на 2)
+    weight 2
+}
+
+# Настройка виртуального роутера (VRRP)
+vrrp_instance VI_POSTGRES {
+    # Начальная роль узла (MASTER — основной владелец VIP)
+    state MASTER
+    # Сетевой интерфейс, на который будет вешаться плавающий IP
+    interface eth0
+    # Идентификатор группы VRRP (от 1 до 255). Должен быть одинаковым на lb1 и lb2
+    virtual_router_id 51
+    # Базовый приоритет узла (у MASTER должен быть выше, чем у BACKUP)
+    priority 101
+    # Как часто (в секундах) мастер отправляет резервному узлу сигнал «я жив»
+    advert_int 1
+
+    # Простая аутентификация, чтобы случайные серверы в сети не перехватили VIP
+    authentication {
+        # Тип аутентификации (по паролю)
+        auth_type PASS
+        # Общий пароль (максимум 8 символов, должен совпадать на обоих серверах)
+        auth_pass VrrpPass1
+    }
+
+    # Список плавающих IP-адресов, которыми управляет эта группа
+    virtual_ipaddress {
+        10.0.0.100/24
+    }
+
+    # Привязываем скрипт проверки HAProxy к судьбе плавающего IP
+    track_script {
+        chk_haproxy
+    }
+}
+ 
+4.2. На резервном сервере lb2 (BACKUP)
+Файл: /etc/keepalived/keepalived.conf (отличается только тремя строками: router_id, state и priority):
+text
+global_defs {
+    # Уникальное имя второго узла
+    router_id LVS_HAPROXY_2
+    script_user root
+    enable_script_security
+}
+
+vrrp_script chk_haproxy {
+    script "/usr/bin/killall -0 haproxy"
+    interval 2
+    weight 2
+}
+
+vrrp_instance VI_POSTGRES {
+    # Начальная роль узла (BACKUP — ждет в резерве)
+    state BACKUP
+    interface eth0
+    virtual_router_id 51
+    # Приоритет ниже, чем на lb1 (100 < 101)
+    priority 100
+    advert_int 1
+
+    authentication {
+        auth_type PASS
+        auth_pass VrrpPass1
+    }
+
+    virtual_ipaddress {
+        10.0.0.100/24
+    }
+
+    track_script {
+        chk_haproxy
+    }
+}
+ 
+Этап 5. Конфигурация Prometheus (на сервере мониторинга)
+5.1. Сбор метрик (/etc/prometheus/prometheus.yml)
+Добавьте секцию опроса в блок scrape_configs:
+yaml
+# Список задач по сбору метрик
+scrape_configs:
+  # Произвольное имя задачи для идентификации в Prometheus/Grafana
+  - job_name: 'haproxy_postgres'
+    # Как часто опрашивать метрики (каждые 15 секунд)
+    scrape_interval: 15s
+    # Список серверов с включенным встроенным экспортером HAProxy
+    static_configs:
+      - targets: ['10.0.0.10:8405', '10.0.0.11:8405']
+ 
+5.2. Правила алертов (/etc/prometheus/rules/haproxy_postgres_alerts.yml)
+Подключите этот файл в prometheus.yml в разделе rule_files:
+yaml
+# Группа правил оповещения
+groups:
+  # Название группы
+  - name: haproxy_postgres_alerts
+    rules:
+      # Название первого правила
+      - alert: PostgresPrimaryDown
+        # Условие срабатывания: активных серверов в пуле записи равно 0
+        expr: haproxy_backend_active_servers{proxy="bk_postgres_primary"} == 0
+        # Ждать 10 секунд перед отправкой алерта (защита от ложных срабатываний при мгновенном switchover)
+        for: 10s
+        # Метки уровня важности для маршрутизации в Alertmanager
+        labels:
+          severity: critical
+        # Текстовое описание для отправки в Telegram / Slack / Email
+        annotations:
+          summary: "Нет доступного Primary-сервера PostgreSQL"
+          description: "HAProxy {{ $labels.instance }} не видит активного мастера в bk_postgres_primary."
+
+      # Название второго правила
+      - alert: PostgresAllReplicasDownOrLagging
+        # Условие: в пуле чтения не осталось ни одной живой/актуальной реплики
+        expr: haproxy_backend_active_servers{proxy="bk_postgres_replicas"} == 0
+        # Ждать 30 секунд перед отправкой предупреждения
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "Все реплики недоступны или отстали по lag"
+          description: "Пул bk_postgres_replicas пуст на {{ $labels.instance }}. Чтение переключено на мастер."
+
+      # Название третьего правила
+      - alert: HAProxyExporterDown
+        # Условие: Prometheus не может достучаться до порта 8405 одного из балансировщиков
+        expr: up{job="haproxy_postgres"} == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Узел HAProxy недоступен ({{ $labels.instance }})"
+          description: "Потеряна связь с метриками HAProxy на {{ $labels.instance }}."
+ 
+Этап 6. Шпаргалка по управлению (включение, отключение, проверка)
+1. Управление системными службами (Systemd)
+Действие	HAProxy	Keepalived	Rsyslog	Prometheus
+Проверка синтаксиса конфига	sudo haproxy -c -f /etc/haproxy/haproxy.cfg	sudo keepalived -t -f /etc/keepalived/keepalived.conf	sudo rsyslogd -N1	promtool check config /etc/prometheus/prometheus.yml
+Включить автозапуск и стартовать	sudo systemctl enable --now haproxy	sudo systemctl enable --now keepalived	sudo systemctl enable --now rsyslog	sudo systemctl enable --now prometheus
+Применить конфиг без разрыва сессий	sudo systemctl reload haproxy	sudo systemctl reload keepalived	sudo systemctl restart rsyslog	sudo systemctl reload prometheus
+Полный перезапуск	sudo systemctl restart haproxy	sudo systemctl restart keepalived	sudo systemctl restart rsyslog	sudo systemctl restart prometheus
+Остановить службу	sudo systemctl stop haproxy	sudo systemctl stop keepalived	sudo systemctl stop rsyslog	sudo systemctl stop prometheus
+Отключить автозапуск	sudo systemctl disable haproxy	sudo systemctl disable keepalived	sudo systemctl disable rsyslog	sudo systemctl disable prometheus
+Проверить статус и ошибки	sudo systemctl status haproxy	sudo systemctl status keepalived	sudo systemctl status rsyslog	sudo systemctl status prometheus
+2. Управление нодами БД «на лету» (без перезапуска HAProxy)
+Используется перед плановыми техработами на серверах PostgreSQL:
+Мягко вывести реплику pg2 из балансировки (новые запросы не идут, старые спокойно завершаются):
+bash
+echo "set server bk_postgres_replicas/pg2 state drain" | sudo socat stdio /run/haproxy/admin.sock
+ 
+Полностью отключить pg2 на время обслуживания (остановить проверки и трафик):
+bash
+echo "set server bk_postgres_replicas/pg2 state maint" | sudo socat stdio /run/haproxy/admin.sock
+ 
+Вернуть pg2 обратно в работу:
+bash
+echo "set server bk_postgres_replicas/pg2 state ready" | sudo socat stdio /run/haproxy/admin.sock
+ 
+Войти в интерактивную консоль HAProxy (после запуска введите prompt, для выхода — quit):
+bash
+sudo socat readline /run/haproxy/admin.sock
+ 
+3. Управление плавающим IP (VIP) в Keepalived
+Узнать, на каком сервере сейчас находится VIP (10.0.0.100):
+bash
+ip -br a show eth0
+ 
+(Адрес 10.0.0.100/24 будет отображаться только на активном узле).
+Принудительно переключить VIP с lb1 на lb2 (например, для обновления ОС на lb1):
+Просто остановите Keepalived или HAProxy на lb1 (sudo systemctl stop keepalived) — через 2 секунды адрес автоматически переедет на lb2. После запуска службы на lb1 (sudo systemctl start keepalived) VIP вернется обратно, так как у lb1 приоритет выше (101 против 100).
+Если потребуется, могу подсказать:
+Как адаптировать блок vrrp_instance в Keepalived для публичного облака (замена multicast на unicast_peer), если ваши серверы находятся в облачной сети
+Как настроить файрвол (ufw / iptables), чтобы закрыть порты 7000 (статистика) и 8405 (метрики) от посторонних IP-адресов
+
+
+
+
+Как адаптировать блок vrrp_instance в Keepalived для публичного облака (замена multicast на unicast_peer), если ваши серверы находятся в облачной сети    ,                                     Как настроить файрвол (ufw / iptables), чтобы закрыть порты 7000 (статистика) и 8405 (метрики) от посторонних IP-адресов
+В публичных облаках (AWS, GCP, Yandex Cloud, Selectel, DigitalOcean) блокируется стандартный VRRP multicast-трафик, поэтому в Keepalived необходимо явно указать IP-адреса соседей через директивы unicast_src_ip и unicast_peer, а доступ к служебным портам 7000 и 8405 проще всего закрыть через ufw, разрешив их только для сервера мониторинга и админской подсети.
+1. Адаптация Keepalived для облака (unicast_peer)
+В режиме Unicast узлы обмениваются VRRP-пакетами напрямую по своим реальным (внутренним) IP-адресам.
+(Важно: в некоторых облаках, таких как AWS или Yandex Cloud, помимо настройки Unicast, может потребоваться привязать вторичный IP к сетевому интерфейсу через API облака с помощью скрипта notify_master, так как виртуальный свитч облака фильтрует неизвестные IP-пакеты).
+1.1. Блок vrrp_instance для lb1 (IP 10.0.0.10, MASTER)
+Замените секцию vrrp_instance в /etc/keepalived/keepalived.conf на lb1:
+text
+vrrp_instance VI_POSTGRES {
+    state MASTER
+    interface eth0
+    virtual_router_id 51
+    priority 101
+    advert_int 1
+
+    # Реальный внутренний IP-адрес ЭТОГО сервера (lb1)
+    unicast_src_ip 10.0.0.10
+
+    # Список реальных IP-адресов ОСТАЛЬНЫХ участников кластера (lb2)
+    unicast_peer {
+        10.0.0.11
+    }
+
+    authentication {
+        auth_type PASS
+        auth_pass VrrpPass1
+    }
+
+    virtual_ipaddress {
+        10.0.0.100/24
+    }
+
+    track_script {
+        chk_haproxy
+    }
+}
+ 
+1.2. Блок vrrp_instance для lb2 (IP 10.0.0.11, BACKUP)
+В конфиге на lb2 адреса unicast_src_ip и unicast_peer меняются местами:
+text
+vrrp_instance VI_POSTGRES {
+    state BACKUP
+    interface eth0
+    virtual_router_id 51
+    priority 100
+    advert_int 1
+
+    # Реальный внутренний IP-адрес ЭТОГО сервера (lb2)
+    unicast_src_ip 10.0.0.11
+
+    # Список реальных IP-адресов ОСТАЛЬНЫХ участников кластера (lb1)
+    unicast_peer {
+        10.0.0.10
+    }
+
+    authentication {
+        auth_type PASS
+        auth_pass VrrpPass1
+    }
+
+    virtual_ipaddress {
+        10.0.0.100/24
+    }
+
+    track_script {
+        chk_haproxy
+    }
+}
+ 
+После изменения конфигов примените их на обоих серверах: sudo systemctl reload keepalived.
+2. Настройка файрвола (UFW и iptables)
+Необходимо закрыть внешнюю сеть, но оставить открытыми:
+Порт 22 — SSH для администрирования.
+Порты 5000 и 5001 — для серверов приложений (или внутренней подсети 10.0.0.0/24).
+Порт 7000 — только для IP-адреса администратора или VPN.
+Порт 8405 — только для IP-адреса сервера Prometheus (например, 10.0.0.20).
+Протокол VRRP (IP-протокол № 112) — между lb1 и lb2, иначе оба сервера решат, что сосед упал, и одновременно захватят VIP (ситуация split-brain).
+Вариант А: Настройка через UFW (рекомендуется для Ubuntu/Debian)
+Выполните на обоих балансировщиках (lb1 и lb2):
+bash
+# 1. Базовая политика: запретить все входящие, разрешить все исходящие
+sudo ufw default deny incoming
+sudo ufw default allow outgoing
+
+# 2. Разрешаем SSH (чтобы не потерять доступ к серверу!)
+sudo ufw allow 22/tcp
+
+# 3. Разрешаем трафик к БД (порты 5000 и 5001) только из внутренней сети приложений
+sudo ufw allow from 10.0.0.0/24 to any port 5000 proto tcp
+sudo ufw allow from 10.0.0.0/24 to any port 5001 proto tcp
+
+# 4. Разрешаем веб-статистику (порт 7000) только для IP администратора / VPN (замените на ваш IP)
+sudo ufw allow from 10.0.0.50 to any port 7000 proto tcp
+
+# 5. Разрешаем сбор метрик (порт 8405) только для сервера Prometheus
+sudo ufw allow from 10.0.0.20 to any port 8405 proto tcp
+
+# 6. Разрешаем обмен VRRP-пакетами между узлами Keepalived (на lb1 указать 10.0.0.11, на lb2 — 10.0.0.10)
+sudo ufw allow from 10.0.0.11 proto vrrp
+
+# 7. Включаем файрвол и проверяем правила
+sudo ufw enable
+sudo ufw status numbered
+ 
+Вариант Б: Настройка через чистый iptables
+Если на серверах не используется UFW, используйте эти правила:
+bash
+# Разрешаем уже установленные соединения и локальный трафик (lo)
+sudo iptables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+sudo iptables -A INPUT -i lo -j ACCEPT
+
+# Разрешаем SSH
+sudo iptables -A INPUT -p tcp --dport 22 -j ACCEPT
+
+# Разрешаем VRRP (протокол 112) между балансировщиками (на lb2 заменить 10.0.0.11 на 10.0.0.10)
+sudo iptables -A INPUT -p vrrp -s 10.0.0.11 -j ACCEPT
+
+# Разрешаем порты БД (5000, 5001) для внутренней сети
+sudo iptables -A INPUT -p tcp -s 10.0.0.0/24 -m multiport --dports 5000,5001 -j ACCEPT
+
+# Разрешаем статистику (7000) только для админа и метрики (8405) только для Prometheus
+sudo iptables -A INPUT -p tcp -s 10.0.0.50 --dport 7000 -j ACCEPT
+sudo iptables -A INPUT -p tcp -s 10.0.0.20 --dport 8405 -j ACCEPT
+
+# Блокируем все остальные входящие пакеты
+sudo iptables -P INPUT DROP
+
+# Сохраняем правила, чтобы они не пропали после перезагрузки (пакет iptables-persistent)
+sudo apt install -y iptables-persistent
+sudo netfilter-persistent save
+ 
+Уточните, пожалуйста, в каком именно облаке или среде (AWS, Yandex Cloud, Hetzner, VMware, bare-metal) размещены ваши серверы? В некоторых облаках при переключении VIP требуется небольшой notify-скрипт для вызова API облачного провайдера, и я смогу подготовить его под вашу платформу.
+
+
+
+
+AWS, Yandex Cloud, Hetzner, VMware, bare-metal
+Работа плавающего IP (VIP) кардинально отличается в зависимости от среды: для Bare-metal, VMware и частных сетей Hetzner достаточно обычного Keepalived, а в AWS и Yandex Cloud виртуальная сеть не знает о локальных IP-адресах ОС, поэтому там нужен скрипт вызова API облака или штатный облачный балансировщик.
+Ниже приведена сводная таблица с точным решением для каждой из перечисленных платформ.
+Сравнение настройки VIP по платформам
+Платформа	Режим VRRP	Требуется ли API-скрипт?	Как работает переключение VIP
+Bare-metal / VMware	Multicast (базовый конфиг)	Нет	Keepalived сам вешает VIP на интерфейс и отправляет бесплатный ARP-запрос (GARP) в локальную сеть.
+Hetzner (vSwitch / Cloud Private Network)	Unicast (unicast_peer)	Нет (для приватной сети)	Работает внутри изолированной L2-подсети. (Для публичного Floating IP нужен вызов Hetzner API).
+AWS (EC2)	Unicast (unicast_peer)	Да (notify_master)	AWS отбрасывает трафик на неизвестные ему IP. Скрипт переназначает вторичный Private IP на ENI (сетевой интерфейс) нового мастера.
+Yandex Cloud	Unicast (unicast_peer)	Да (или статический маршрут)	В VPC Яндекс Облака нет L2-широковещания (ARP). Используется переключение статического маршрута в таблице маршрутизации через yc CLI.
+1. Bare-metal и VMware
+Что использовать: Базовый конфиг Keepalived (из Этапа 4 выше) без unicast_peer.
+Нюанс для VMware: Если серверы развернуты на VMware ESXi, в настройках виртуального свитча (Port Group) иногда требуется разрешить Forged Transmits = Accept (имитация передачи), иначе гипервизор может заблокировать пакеты с виртуального MAC/IP-адреса после переключения.
+2. Hetzner (Cloud / Dedicated)
+Если VIP используется во внутренней сети (Private Network / vSwitch):
+Используйте конфиг с unicast_peer. Выберите свободный IP из вашей приватной подсети (например, 10.0.0.100), и Keepalived будет переключать его без всяких API.
+Если VIP — это публичный Hetzner Floating IP:
+Нужен notify_master скрипт, который вызывает Hetzner API (curl -X POST https://hetzner.cloud{id}/actions/assign ...), передавая ID текущего сервера.
+3. AWS (EC2)
+В AWS EC2 нельзя просто добавить произвольный IP на eth0 — гипервизор AWS заблокирует пакеты.
+Как сделать правильно:
+В консоли AWS создайте дополнительный Secondary Private IP (например, 10.0.0.100) на сетевом интерфейсе (ENI) узла lb1.
+Выдайте обоим инстансам (lb1 и lb2) IAM-роль с правом ec2:AssignPrivateIpAddresses.
+Добавьте в конфиг Keepalived (vrrp_instance) вызов скрипта notify_master "/etc/keepalived/aws-vip.sh".
+Скрипт /etc/keepalived/aws-vip.sh (сделать исполняемым через chmod +x):
+bash
+#!/bin/bash
+VIP="10.0.0.100"
+# Получаем ID сетевого интерфейса (ENI) текущего сервера через метаданные AWS
+TOKEN=$(curl -s -X PUT "http://169.254.169" -H "X-aws-ec2-metadata-token-ttl-seconds: 60")
+MAC=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169)
+ENI_ID=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169)
+
+# Принудительно забираем Secondary IP на текущий интерфейс
+aws ec2 assign-private-ip-addresses --network-interface-id "$ENI_ID" --private-ip-addresses "$VIP" --allow-reassignment
+ 
+(Альтернатива в AWS: вообще отказаться от Keepalived и поставить перед lb1 и lb2 управляемый AWS Network Load Balancer (NLB)).
+4. Yandex Cloud
+В виртуальной сети Yandex Cloud (VPC) каждый IP жестко привязан к конкретной ВМ, а ARP-запросы не работают.
+Как сделать правильно:
+Выберите IP для VIP из другой подсети, не пересекающейся с подсетью балансировщиков (например, балансировщики в 10.128.0.0/24, а VIP — 10.200.0.100).
+В консоли Yandex Cloud создайте таблицу маршрутизации с маршрутом 10.200.0.100/32 -> next-hop 10.0.0.10 (IP узла lb1) и привяжите её к подсети, где живут ваши приложения.
+Установите на lb1 и lb2 утилиту yc CLI с сервисным аккаунтом, имеющим роль vpc.user.
+Добавьте в vrrp_instance (в режиме unicast_peer) вызов notify_master "/etc/keepalived/yc-vip.sh".
+Скрипт /etc/keepalived/yc-vip.sh:
+bash
+#!/bin/bash
+ROUTE_TABLE_ID="enp1234567890abcdef" # ID вашей таблицы маршрутизации в Yandex Cloud
+VIP_PREFIX="10.200.0.100/32"
+MY_IP="10.0.0.10" # На lb2 указать 10.0.0.11
+
+# Обновляем маршрут в облаке, указывая себя как next-hop для VIP
+yc vpc route-table update "$ROUTE_TABLE_ID" --route destination="$VIP_PREFIX",next-hop="$MY_IP"
+ 
+(Альтернатива в Yandex Cloud: использовать Yandex Network Load Balancer — он сам проверяет порты HAProxy и направляет трафик на живой балансировщик без скриптов и Keepalived).
+Какую именно из этих платформ вы планируете использовать в продакшене? Если выберете AWS или Yandex Cloud, я могу показать, как настроить их нативный Network Load Balancer (NLB) вместо Keepalived — это избавит от необходимости поддерживать VRRP и API-скрипты.
+
+
+
+
+AWS и Yandex Cloud,   как настроить их нативный Network Load Balancer (NLB)
+Использование облачного Network Load Balancer (NLB) позволяет полностью удалить Keepalived, плавающие IP и API-скрипты.
+В этой схеме приложения подключаются к внутреннему IP-адресу (или DNS-имени) самого NLB, а облачный балансировщик распределяет трафик между lb1 и lb2 на уровне L4 (TCP) и сам отключает упавший узел HAProxy.
+Главное изменение в haproxy.cfg для NLB
+Чтобы NLB корректно проверял здоровье самого HAProxy (и не путал его с падением одной из баз), добавьте на lb1 и lb2 специальный HTTP-эндпоинт проверки здоровья на порт 8080:
+haproxy
+# Добавить в конец /etc/haproxy/haproxy.cfg на lb1 и lb2
+frontend healthz
+    bind *:8080
+    mode http
+    monitor-uri /health
+    no log
+ 
+(Теперь при обращении на http://lb_ip:8080/health живой HAProxy всегда будет отдавать 200 OK).
+1. Настройка AWS Network Load Balancer (NLB)
+В AWS используется связка: Target Groups (целевые группы с вашими lb1 и lb2) + Network Load Balancer (слушатели портов 5000 и 5001).
+Шаг 1. Создайте две целевые группы (Target Groups)
+Перейдите в EC2 -> Target Groups -> Create target group:
+Группа для записи (tg-pg-primary):
+Target type: Instances
+Protocol / Port: TCP : 5000
+VPC: выберите вашу VPC.
+Health checks:
+Protocol: HTTP
+Path: /health
+Advanced -> Port: Override -> 8080 (проверяем сам HAProxy).
+Healthy threshold: 2, Unhealthy threshold: 2, Interval: 10s.
+Targets: выберите инстансы lb1 и lb2, нажмите Include as pending below и создайте группу.
+Группа для чтения (tg-pg-replicas):
+Повторите те же действия, но укажите Protocol / Port: TCP : 5001.
+В Health checks также укажите HTTP /health на порт 8080.
+Шаг 2. Создайте Network Load Balancer
+Перейдите в EC2 -> Load Balancers -> Create load balancer -> Network Load Balancer:
+Basic configuration:
+Name: nlb-postgres-patroni
+Scheme: Internal (внутренний, чтобы БД не торчала в интернет).
+Network mapping:
+Выберите вашу VPC и приватные подсети (в тех зонах доступности, где находятся lb1 и lb2).
+Security groups:
+Разрешите входящий TCP-трафик на порты 5000 и 5001 из подсети ваших приложений.
+Listeners and routing:
+Listener 1: Protocol TCP, Port 5000 -> Forward to tg-pg-primary.
+Listener 2: Protocol TCP, Port 5001 -> Forward to tg-pg-replicas.
+Нажмите Create load balancer.
+Итог для AWS: Приложения подключаются к DNS-имени NLB (например, https://amazonaws.com) на порты 5000 и 5001.
+2. Настройка Yandex Network Load Balancer
+В Yandex Cloud архитектура аналогична: создается целевая группа (lb1 и lb2) и сетевой балансировщик с двумя обработчиками.
+Шаг 1. Создайте целевую группу (Target Group)
+Перейдите в консоль Yandex Cloud -> Network Load Balancer -> Целевые группы -> Создать целевую группу:
+Укажите имя: tg-haproxy-postgres.
+Выберите ваши виртуальные машины lb1 и lb2 (и их внутренние IP-адреса в нужной подсети).
+Нажмите Создать.
+Шаг 2. Создайте внутренний сетевой балансировщик
+Перейдите в Network Load Balancer -> Балансировщики -> Создать балансировщик:
+Параметры балансировщика:
+Имя: nlb-postgres-patroni
+Тип: Внутренний (Internal).
+Выберите подсеть (или оставьте автоматическое назначение внутреннего IP-адреса в вашей VPC).
+Обработчик 1 (Запись):
+Имя: primary-rw
+Протокол: TCP
+Порт: 5000
+Целевой порт: 5000
+Обработчик 2 (Чтение):
+Имя: replicas-ro
+Протокол: TCP
+Порт: 5001
+Целевой порт: 5001
+Целевая группа и проверка состояния:
+Выберите созданную группу tg-haproxy-postgres.
+Настройте Проверку состояния (Health check):
+Протокол: HTTP
+Порт: 8080
+Путь: /health
+Интервал: 2 сек, Таймаут: 1 сек, Порог неработоспособности: 2, Порог работоспособности: 2.
+Нажмите Создать.
+Итог для Yandex Cloud: Балансировщик получит постоянный внутренний IP-адрес в вашей сети (например, 10.128.0.50). Приложения подключаются к 10.128.0.50:5000 и 10.128.0.50:5001.
+Важный продакшен-нюанс при работе через NLB (таймауты)
+Облачные NLB в AWS и Yandex Cloud принудительно разрывают неактивные TCP-соединения (Idle Timeout):
+В AWS NLB таймаут простоя жестко зафиксирован на 350 секундах (около 5.8 минут) и не меняется.
+В Yandex NLB таймаут простоя составляет около 3–5 минут.
+Что нужно сделать, чтобы пулы соединений (PgBouncer, HikariCP, SQLAlchemy) не падали с ошибкой connection reset by peer:
+Включите TCP Keepalive в параметрах подключения вашего приложения или PgBouncer, чтобы пакеты проверки жизни отправлялись чаще, чем раз в 3 минуты:
+text
+postgresql://user:pass@nlb-address:5000/mydb?keepalives=1&keepalives_idle=60&keepalives_interval=10&keepalives_count=3
+ 
+Установите максимальное время жизни соединения в пуле приложения (maxLifetime) меньше 5 минут (например, 240 секунд).
+Если вы разворачиваете инфраструктуру через Terraform, я могу сгенерировать готовый Terraform-код (.tf) для создания этого NLB и целевых групп в AWS или Yandex Cloud. Нужен ли такой шаблон?
+
+
+
+
+напиши готовую конфигурацию PgBouncer для этого
+Ниже приведена готовая продакшен-конфигурация PgBouncer, оптимизированная для работы в связке с HAProxy и облачным Network Load Balancer (AWS / Yandex Cloud).
+Где лучше ставить PgBouncer в этой архитектуре?
+В продакшене с Patroni используется один из двух вариантов:
+Рядом с HAProxy (на серверах lb1 и lb2): Приложения -> NLB -> PgBouncer (на lb1/lb2) -> локальный HAProxy (127.0.0.1:5000 и 127.0.0.1:5001) -> ноды БД. Этот вариант удобнее тем, что не нужно настраивать аутентификацию на каждой ноде БД отдельно, а пул единый.
+На каждом сервере PostgreSQL (pg1, pg2, pg3): Приложения -> NLB -> HAProxy -> PgBouncer (на ноде БД) -> PostgreSQL.
+Ниже приведён конфиг для первого варианта (PgBouncer стоит на lb1 и lb2 перед локальным HAProxy). Приложения подключаются к NLB на порты 6432 (запись) и 6433 (чтение) — либо к одному порту 6432, но к разным именам баз (mydb_rw и mydb_ro).
+1. Конфигурационный файл /etc/pgbouncer/pgbouncer.ini
+ini
+[databases]
+; Виртуальная база для записи -> смотрит в локальный порт HAProxy 5000 (Primary)
+mydb_rw = host=127.0.0.1 port=5000 dbname=mydb
+
+; Виртуальная база для чтения -> смотрит в локальный порт HAProxy 5001 (Replicas)
+mydb_ro = host=127.0.0.1 port=5001 dbname=mydb
+
+[pgbouncer]
+; Слушать все сетевые интерфейсы на стандартном порту 6432
+listen_addr = 0.0.0.0
+listen_port = 6432
+
+; UNIX-сокет для локального администрирования (psql -p 6432 -U pgbouncer pgbouncer)
+unix_socket_dir = /var/run/postgresql
+
+; Файл логирования и PID-файл
+logfile = /var/log/postgresql/pgbouncer.log
+pidfile = /var/run/postgresql/pgbouncer.pid
+
+; ==============================================================================
+; АУТЕНТИФИКАЦИЯ (Рекомендуется scram-sha-256 или md5)
+; ==============================================================================
+auth_type = scram-sha-256
+auth_file = /etc/pgbouncer/userlist.txt
+
+; Пользователи, которым разрешено подключаться к виртуальной консоли pgbouncer
+admin_users = postgres, pgbouncer
+stats_users = stats_user
+
+; ==============================================================================
+; РЕЖИМ ПУЛИНГА И ЛИМИТЫ СОЕДИНЕНИЙ
+; ==============================================================================
+; transaction — оптимальный режим для микросервисов и веб-приложений.
+; Соединение с БД выдается только на время выполнения одной транзакции.
+pool_mode = transaction
+
+; Максимальное количество клиентских подключений к PgBouncer
+max_client_conn = 5000
+
+; Размер пула реальных соединений к PostgreSQL (на каждую пару база+пользователь)
+default_pool_size = 50
+
+; Минимальное количество прогретых соединений, которые держатся открытыми всегда
+min_pool_size = 10
+
+; Резервный пул (добавляется к default_pool_size при резких скачках нагрузки)
+reserve_pool_size = 10
+reserve_pool_timeout = 3
+
+; Лимит соединений на одного пользователя и на одну базу (защита от перегрузки)
+max_user_connections = 200
+max_db_connections = 200
+
+; ==============================================================================
+; ТАЙМАУТЫ И ЗАЩИТА ОТ ОБРЫВОВ В ОБЛАКЕ (AWS NLB / Yandex NLB)
+; ==============================================================================
+; КРИТИЧНО ДЛЯ ОБЛАКА: AWS NLB рвет тихие коннекты через 350 сек, Yandex — через ~180-300 сек.
+; Включаем TCP Keepalive на уровне ОС, чтобы NLB видел активность и не сбрасывал сессии.
+tcp_keepalive = 1
+tcp_keepidle = 60
+tcp_keepintvl = 10
+tcp_keepcnt = 3
+
+; Принудительно закрывать серверное соединение через 240 секунд (меньше 350 сек у AWS NLB),
+; чтобы не нарваться на «битый» коннект, сброшенный облачным балансировщиком.
+server_lifetime = 240
+
+; Закрывать простаивающие соединения с БД быстрее (через 60 секунд)
+server_idle_timeout = 60
+
+; Сколько секунд клиент может ждать свободный слот в пуле, прежде чем получит ошибку
+query_wait_timeout = 30
+
+; ==============================================================================
+; БЫСТРОЕ ВОССТАНОВЛЕНИЕ ПРИ FAILOVER (ПЕРЕКЛЮЧЕНИИ ЛИДЕРА В PATRONI)
+; ==============================================================================
+; Если HAProxy разорвал коннект при смене мастера, ждать всего 1 секунду перед переподключением
+server_login_retry = 1
+
+; Сбрасывать состояние сессии (DISCARD ALL) перед возвратом соединения в пул
+server_reset_query = DISCARD ALL
+
+; Не спамить в лог при каждом подключении/отключении клиента (экономит диск)
+log_connections = 0
+log_disconnections = 0
+log_pooler_errors = 1
+ 
+2. Файл пользователей /etc/pgbouncer/userlist.txt
+В этот файл нужно добавить логины и хэши паролей (из системной таблицы pg_shadow в PostgreSQL):
+text
+"app_user" "SCRAM-SHA-256$4096:ваш_соленый_хэш_пароля_из_pg_shadow"
+"postgres" "SCRAM-SHA-256$4096:хэш_пароля_суперпользователя"
+ 
+Как получить готовую строку прямо из PostgreSQL (выполнить на мастере):
+sql
+SELECT '"' || usename || '" "' || passwd || '"' FROM pg_shadow WHERE usename = 'app_user';
+ 
+3. Что нужно поменять в настройках NLB и HAProxy для работы с PgBouncer
+В AWS NLB / Yandex NLB:
+Вместо портов 5000 и 5001 откройте для приложений один порт 6432 и направьте его на целевую группу с lb1 и lb2 (на порт 6432 PgBouncer).
+Порты HAProxy 5000 и 5001 теперь используются только локально (127.0.0.1) на самих узлах lb1 и lb2.
+В строках подключения приложений:
+Для записи: postgresql://app_user:pass@nlb-address:6432/mydb_rw
+Для чтения: postgresql://app_user:pass@nlb-address:6432/mydb_ro
+(Важно: так как используется pool_mode = transaction, убедитесь, что в коде приложения отключены серверные PREPARE-запросы — например, для JDBC добавьте prepareThreshold=0, а для pgx / psycopg3 отключите авто-подготовку стейтментов, либо используйте PgBouncer 1.21+, который поддерживает prepared statements в транзакционном режиме).
+Если нужно, можем разобрать:
+Как настроить встроенный пулинг prepared statements в PgBouncer 1.21+ (max_prepared_statements), чтобы не менять код приложения
+Как подключить Prometheus-экспортер для PgBouncer, чтобы видеть очереди клиентов и утилизацию пула в Grafana
+
+
+
+
+Как настроить встроенный пулинг prepared statements в PgBouncer 1.21+ (max_prepared_statements), чтобы не менять код приложения                                                             , Как подключить Prometheus-экспортер для PgBouncer, чтобы видеть очереди клиентов и утилизацию пула в Grafana
+Включить поддержку подготовленных запросов в PgBouncer 1.21+ можно добавлением одной директивы max_prepared_statements = 200 в секцию [pgbouncer], а для сбора метрик очередей и пула в Grafana подключается официальный pgbouncer_exporter (обычно на порту 9127), который опрашивает внутреннюю виртуальную базу pgbouncer.
+
+
+PgBouncer
+ 
++3
+1. Встроенный пулинг prepared statements (PgBouncer 1.21+)
+Начиная с версии 1.21, PgBouncer умеет перехватывать подготовленные запросы на уровне бинарного протокола PostgreSQL (Parse, Bind, Execute), присваивать им внутренние имена (PGBOUNCER_1, PGBOUNCER_2...) и автоматически создавать их на том серверном соединении, которое выдано клиенту для текущей транзакции. 
+Настройка в /etc/pgbouncer/pgbouncer.ini
+Добавьте в секцию [pgbouncer]: 
+ini
+[pgbouncer]
+pool_mode = transaction
+
+; Максимальное количество кэшируемых prepared statements на ОДНО серверное соединение.
+; Рекомендуемое значение для продакшена: 100–200 (работает по принципу LRU-кэша: старые вытесняются).
+max_prepared_statements = 200
+ 
+(Примечание: убедитесь, что параметр server_reset_query оставлен по умолчанию как DISCARD ALL — начиная с PgBouncer 1.21, при включённом max_prepared_statements > 0 сам PgBouncer корректно управляет очисткой и повторным созданием стейтментов при сбросе сессии).
+Примените настройку без разрыва соединений:
+bash
+sudo systemctl reload pgbouncer
+ 
+Важные ограничения, о которых нужно знать
+Работает только на уровне протокола драйвера: поддерживаются PreparedStatement в JDBC, psycopg3, pgx, asyncpg, libpq (PQprepare).
+Не поддерживаются ручные SQL-команды: если приложение отправляет в виде обычного текста запросы PREPARE my_stmt AS ... и EXECUTE my_stmt, они не кэшируются и вызовут ошибку в режиме transaction.
+Потребление памяти в PostgreSQL: каждый закэшированный prepared statement занимает немного оперативной памяти внутри процесса postgres на бэкенде. Не ставьте слишком огромные значения (например, 10000) при большом default_pool_size.
+
+
+Stack Overflow
+ 
++1
+2. Подключение Prometheus-экспортера (pgbouncer_exporter)
+Официальный prometheus-community/pgbouncer_exporter подключается к административной базе pgbouncer (выполняет команды SHOW POOLS, SHOW STATS, SHOW LISTS) и отдаёт метрики по HTTP на порту 9127.
+
+
+GitHub
+ 
++1
+Шаг 1. Настройте пользователя статистики в PgBouncer
+Добавьте отдельного пользователя stats_user (с правами только на чтение статистики, без прав на перезапуск/остановку PgBouncer) в /etc/pgbouncer/pgbouncer.ini:
+ini
+[pgbouncer]
+stats_users = stats_user
+ 
+Добавьте его в /etc/pgbouncer/userlist.txt (можно с обычным паролем или MD5/SCRAM-хэшем):
+text
+"stats_user" "StrongStatsPassword123!"
+ 
+Перечитайте конфиг: sudo systemctl reload pgbouncer.
+Шаг 2. Установите и запустите pgbouncer_exporter (на lb1 и lb2)
+Скачайте последний релиз со страницы релизов pgbouncer_exporter на GitHub (или установите пакет prometheus-pgbouncer-exporter из репозитория ОС):
+
+
+UbuntuUpdates
+bash
+# Пример установки бинарного файла (проверьте актуальную версию на GitHub)
+wget https://github.com
+tar xvf pgbouncer_exporter-0.7.0.linux-amd64.tar.gz
+sudo mv pgbouncer_exporter-0.7.0.linux-amd64/pgbouncer_exporter /usr/local/bin/
+sudo chmod +x /usr/local/bin/pgbouncer_exporter
+ 
+Создайте systemd-сервис /etc/systemd/system/pgbouncer_exporter.service:
+ini
+[Unit]
+Description=Prometheus PgBouncer Exporter
+After=network.target pgbouncer.service
+
+[Service]
+User=postgres
+Group=postgres
+Type=simple
+ExecStart=/usr/local/bin/pgbouncer_exporter \
+  --pgBouncer.connectionString="postgres://stats_user:StrongStatsPassword123!@127.0.0.1:6432/pgbouncer?sslmode=disable" \
+  --web.listen-address=":9127"
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+ 
+Запустите экспортер:
+bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now pgbouncer_exporter
+ 
+Проверьте метрики: curl http://localhost:9127/metrics | grep pgbouncer_pools.
+Шаг 3. Добавьте сбор метрик в prometheus.yml
+На сервере Prometheus добавьте задачу:
+yaml
+scrape_configs:
+  - job_name: 'pgbouncer'
+    scrape_interval: 15s
+    static_configs:
+      - targets: ['10.0.0.10:9127', '10.0.0.11:9127'] # IP узлов lb1 и lb2
+ 
+(Не забудьте открыть порт 9127 в файрволе ufw/iptables только для IP-адреса сервера Prometheus).
+3. Ключевые метрики и алерты для Grafana
+В Grafana можно импортировать готовый дашборд (например, ID 14014 или 18384 — PgBouncer Dashboard), либо построить графики по главным метрикам: 
+Очередь клиентов (pgbouncer_pools_client_waiting_connections):
+Количество приложений, которые прямо сейчас ждут освобождения коннекта к PostgreSQL. В норме должно быть 0. Если значение растёт — пора увеличивать default_pool_size или оптимизировать медленные SQL-запросы.
+Максимальное время ожидания в очереди (pgbouncer_pools_client_maxwait_seconds):
+Сколько секунд самый «старый» клиент в очереди ждёт свободное соединение.
+Утилизация пула (pgbouncer_pools_server_active_connections vs pgbouncer_pools_server_idle_connections):
+Показывает, сколько реальных коннектов к БД сейчас занято выполнением транзакций (active), а сколько простаивает в резерве (idle).
+Среднее время выполнения запросов (rate(pgbouncer_stats_queries_duration_seconds_total[1m]) / rate(pgbouncer_stats_queries_pooled_total[1m])):
+Реальная задержка выполнения SQL-запросов глазами пулера. 
+Правило алерта для Prometheus (очередь в пуле):
+yaml
+- alert: PgBouncerClientWaiting
+  expr: pgbouncer_pools_client_waiting_connections > 5
+  for: 30s
+  labels:
+    severity: warning
+  annotations:
+    summary: "Очередь подключений в PgBouncer ({{ $labels.database }})"
+    description: "На {{ $labels.instance }} в очереди ожидания БД {{ $labels.database }} скопилось {{ $value }} клиентов."
+ 
+Нужна ли помощь с:
+Настройкой безопасного хранения паролей для pgbouncer_exporter (через файл .pgpass или EnvironmentFile, чтобы пароль не светился в списке процессов ps aux)?
+Расчётом оптимального default_pool_size под количество ядер CPU ваших серверов PostgreSQL?
+
+
+
+
+
+
+
++6
+
+Stack Harbor
+PgBouncer transaction-pool mode for PostgreSQL
+Aug 31, 2025 — Prepared statements — by default, a PREPARE in one transaction is invisible to the next because it ran on a different backend. PgB...
+
+
+PgBouncer
+PgBouncer config
+max_prepared_statements. When this is set to a non-zero value PgBouncer tracks protocol-level named prepared statements related co...
+
+
+GitHub
+Prometheus exporter for PgBouncer · GitHub
+# Metrics | PgBouncer column | Prometheus Metric | Description | | --- | --- | --- | | stats_total_query_count | pgbouncer_stats_q...
+
+Настройкой безопасного хранения паролей для pgbouncer_exporter (через файл .pgpass или EnvironmentFile, чтобы пароль не светился в списке процессов ps aux)?                                              
+                                                        Расчётом оптимального default_pool_size под количество ядер CPU ваших серверов PostgreSQL?
+Чтобы убрать пароль от pgbouncer_exporter из списка процессов ps aux, проще всего вынести строку подключения в защищённый EnvironmentFile с правами 600, а оптимальный default_pool_size для PostgreSQL рассчитывается по формуле (Количество ядер CPU × 2) + количество дисков и делится между всеми экземплярами PgBouncer.
+1. Безопасное хранение пароля для pgbouncer_exporter
+Когда строка подключения передаётся напрямую в ExecStart, любой пользователь на сервере может увидеть пароль, выполнив ps aux | grep pgbouncer_exporter. Чтобы этого избежать, используется переменная окружения PGBOUNCER_EXPORTER_CONNECTION_STRING (библиотека kingpin, на которой собран экспортер, автоматически считывает её, если не передавать флаг --pgBouncer.connectionString).
+Шаг 1. Создайте защищённый файл с переменными окружения
+Создайте директорию (если её нет) и файл /etc/default/pgbouncer_exporter:
+bash
+sudo nano /etc/default/pgbouncer_exporter
+ 
+Впишите в него строку подключения:
+ini
+PGBOUNCER_EXPORTER_CONNECTION_STRING="postgres://stats_user:StrongStatsPassword123!@127.0.0.1:6432/pgbouncer?sslmode=disable"
+ 
+Шаг 2. Ограничьте права доступа (только для владельца)
+Назначьте владельцем пользователя postgres (от имени которого работает сервис) и закройте чтение для всех остальных:
+bash
+sudo chown postgres:postgres /etc/default/pgbouncer_exporter
+sudo chmod 600 /etc/default/pgbouncer_exporter
+ 
+Шаг 3. Обновите systemd-юнит /etc/systemd/system/pgbouncer_exporter.service
+Уберите пароль из ExecStart и подключите EnvironmentFile:
+ini
+[Unit]
+Description=Prometheus PgBouncer Exporter
+After=network.target pgbouncer.service
+
+[Service]
+User=postgres
+Group=postgres
+Type=simple
+EnvironmentFile=/etc/default/pgbouncer_exporter
+ExecStart=/usr/local/bin/pgbouncer_exporter --web.listen-address=":9127"
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+ 
+Примените изменения и проверьте вывод ps aux:
+bash
+sudo systemctl daemon-reload
+sudo systemctl restart pgbouncer_exporter
+ps aux | grep pgbouncer_exporter
+ 
+Теперь в списке процессов будет виден только флаг --web.listen-address=":9127", без логина и пароля.
+2. Расчёт оптимального default_pool_size под CPU серверов БД
+Главная ошибка при настройке пулера — выставить default_pool_size = 500, думая, что «чем больше, тем быстрее». На практике при одновременной активной работе сотен процессов PostgreSQL начинает тратить огромное количество времени на переключение контекста процессора (context switching) и блокировки памяти, из-за чего общая пропускная способность падает.
+Шаг 1. Базовая формула пропускной способности одного сервера БД
+Классическая формула, рекомендованная разработчиками PostgreSQL:
+
+
+Для современных облачных дисков (NVMe / SSD) параметр «количество дисков» принимают за 1 или 2.
+Пример 1: Сервер БД имеет 8 vCPU и NVMe-диск → 
+
+
+
+
+
+⁠ активных соединений.
+Пример 2: Сервер БД имеет 16 vCPU → 
+
+
+
+
+
+⁠ активных соединений.
+Пример 3: Сервер БД имеет 32 vCPU → 
+
+
+
+
+
+⁠ активных соединений.
+(Примечание: это число одновременно выполняющих запросы соединений, а не общее количество клиентов — с этим справляется max_client_conn = 5000, ставя лишние запросы в микроочередь на миллисекунды).
+Шаг 2. Деление пула между несколькими PgBouncer (lb1 и lb2)
+Так как у вас два балансировщика (lb1 и lb2), через оба одновременно идёт трафик от NLB, и каждый из них открывает свой пул соединений к мастеру. Чтобы не перегрузить сервер БД, итоговое число нужно разделить на количество активных экземпляров PgBouncer (и оставить небольшой запас на случай падения одного lb).
+Формула для pgbouncer.ini:
+
+
+Характеристики сервера БД (PostgreSQL)	Рекомендуемый общий пул на БД	default_pool_size (при 2 узлах lb1 + lb2)	reserve_pool_size (на каждый lb)
+4 vCPU, SSD/NVMe	~10–12	6	2
+8 vCPU, SSD/NVMe	~18–20	10	4
+16 vCPU, SSD/NVMe	~35–40	20	5
+32 vCPU, SSD/NVMe	~65–75	35	10
+Важные нюансы расчёта:
+Несколько пользователей или баз: default_pool_size задаётся на каждую пару (база, пользователь). Если у вас к базе mydb_rw подключаются два разных микросервиса под разными логинами (service_a и service_b), каждый из них получит свой пул размера default_pool_size. В этом случае обязательно ограничьте общий потолок через параметр max_db_connections (например, max_db_connections = 25 для 16 vCPU на каждом lb).
+Параметр max_connections в самом PostgreSQL (Patroni): В конфиге PostgreSQL значение max_connections всегда должно быть больше суммы всех возможных пулов от всех PgBouncer + запас (минимум 100–200 для служебных нужд, репликации и админов).
+Чтобы точно откалибровать параметры под вашу нагрузку, уточните, пожалуйста:
+Сколько ядер vCPU и ОЗУ на ваших серверах PostgreSQL?
+Сколько разных пользователей (логинов) подключаются к базе данных через PgBouncer?
+
+
+
+
+16 vCPU, 128 гб ОЗУ,                                       10 разных пользователей (логинов)
+Для серверов БД с 16 vCPU и 128 ГБ ОЗУ при 10 разных пользователях (логинах) оптимальный общий бюджет активных соединений на одну ноду БД составляет ~40–50 коннектов, поэтому на каждом из двух PgBouncer (lb1 и lb2) нужно выставить default_pool_size = 5 и жёстко ограничить общий потолок на базу через max_db_connections = 25.
+Почему так важно ограничить пул при 10 пользователях
+В PgBouncer параметр default_pool_size выделяется персонально для каждой пары (база, пользователь).
+Если оставить default_pool_size = 20, то 10 пользователей с двух балансировщиков (10 × 20 × 2) смогут одновременно открыть 400 активных транзакций на 16 ядрах процессора, что вызовет жёсткую деградацию производительности из-за конкуренции за CPU.
+1. Готовые лимиты для /etc/pgbouncer/pgbouncer.ini (на lb1 и lb2)
+Замените блок пулинга в вашем конфиге PgBouncer на эти рассчитанные значения:
+ini
+[pgbouncer]
+pool_mode = transaction
+
+; Общий лимит клиентских подключений от всех микросервисов к одному PgBouncer
+max_client_conn = 5000
+
+; Базовый пул на ОДНОГО пользователя (10 пользователей * 5 = до 50 коннектов в теории,
+; но ниже мы ограничиваем реальный потолок через max_db_connections)
+default_pool_size = 5
+
+; Держать по 1 прогретому соединению на пользователя, чтобы не тратить время на установку TCP
+min_pool_size = 1
+
+; Резервный пул (добавится к default_pool_size, если конкретный сервис упрётся в лимит 5 коннектов)
+reserve_pool_size = 3
+reserve_pool_timeout = 2
+
+; ЖЁСТКИЙ ПОТОЛОК НА ВСЮ БАЗУ (для 16 vCPU на каждый из 2-х балансировщиков).
+; Даже если все 10 сервисов одновременно дадут пик, lb1 откроет максимум 25 коннектов к БД,
+; и lb2 откроет максимум 25 (итого не более 50 активных соединений на 16 ядер).
+max_db_connections = 25
+
+; Максимум соединений на одного конкретного пользователя (защита от одного «зависшего» сервиса,
+; чтобы он не съел все 25 слотов и не оставил без базы остальные 9 микросервисов)
+max_user_connections = 10
+ 
+(Примечание: если среди 10 логинов есть 1–2 «тяжёлых» монолита, а остальные 8 — редкие фоновые воркеры, можно задать персональный размер пула прямо в секции [databases] или оставить динамическое распределение через max_user_connections = 10 и max_db_connections = 25 — тогда активные сервисы сами заберут свободные слоты).
+2. Рекомендуемые параметры PostgreSQL (в конфиге Patroni) под 16 vCPU / 128 ГБ ОЗУ
+Чтобы сервер БД максимально эффективно использовал 128 ГБ оперативной памяти и не упёрся в лимиты соединений от двух PgBouncer, проверьте в секции postgresql.parameters вашего конфига Patroni следующие значения:
+yaml
+postgresql:
+  parameters:
+    # Запас с учётом 2 балансировщиков (25 на запись + 25 на чтение с мастера при фолбэке) + репликация и админы
+    max_connections: 250
+
+    # 25% от 128 ГБ ОЗУ — классический оптимум для кэша страниц PostgreSQL
+    shared_buffers: 32GB
+
+    # 75% от 128 ГБ ОЗУ — подсказка планировщику, сколько памяти доступно под кэш ОС + shared_buffers
+    effective_cache_size: 96GB
+
+    # Память на сортировки/хэши на одну операцию (при 50 активных коннектах безопасно выделить 64MB)
+    work_mem: 64MB
+
+    # Память для фонового VACUUM и создания индексов
+    maintenance_work_mem: 2GB
+
+    # Настройки под быстрые облачные NVMe/SSD диски
+    random_page_cost: 1.1
+    effective_io_concurrency: 200
+ 
+Сводная проверка баланса ресурсов
+Штатная нагрузка на Primary: максимум 25 (от lb1) + 25 (от lb2) = 50 активных соединений на 16 vCPU (~3 потока на ядро — идеальный баланс без простоя CPU и без перегрузки).
+Пиковая нагрузка (если упали все реплики и чтение mydb_ro переключилось на Primary): максимум 50 (запись) + 50 (чтение) = 100 соединений, что с большим запасом укладывается в max_connections = 250 и безопасно по памяти (100 × 64MB work_mem ≈ 6.4 ГБ в худшем случае из 128 ГБ).
+Если среди ваших 10 логинов есть сервисы с разным приоритетом (например, 2 основных высоконагруженных API и 8 второстепенных), уточните их распределение нагрузки — я покажу, как в [databases] задать индивидуальный pool_size для каждого пользователя.
+
+
+
+
+как в [databases] задать индивидуальный pool_size для каждого пользователя
+В PgBouncer индивидуальный pool_size задаётся не на уровне логина в [databases], а через создание отдельных виртуальных алиасов (имён баз данных) в секции [databases] с параметром pool_size=N, либо через секцию [users] с параметром max_user_connections=N.
+В синтаксисе секции [databases] параметр user= жёстко фиксирует пользователя подключения, а для распределения разного количества слотов между сервисами используются два стандартных подхода:
+Способ 1. Персональные pool_size через алиасы баз в секции [databases] (Рекомендуется)
+Вы создаёте в [databases] отдельные точки входа (алиасы) для «тяжёлых» и «лёгких» сервисов. Все они ведут в одну и ту же реальную базу dbname=mydb, но имеют разный выделенный pool_size.
+Пример конфигурации /etc/pgbouncer/pgbouncer.ini:
+ini
+[databases]
+; 1. Алиас для «тяжёлого» основного API (выделяем гарантированный пул в 10 соединений на каждый lb)
+mydb_rw_heavy = host=127.0.0.1 port=5000 dbname=mydb pool_size=10 reserve_pool=5
+
+; 2. Алиас для «средних» сервисов (выделяем по 5 соединений)
+mydb_rw_medium = host=127.0.0.1 port=5000 dbname=mydb pool_size=5
+
+; 3. Базовый алиас для всех остальных 8 фоновых сервисов (по 2 соединения на каждого)
+mydb_rw = host=127.0.0.1 port=5000 dbname=mydb pool_size=2
+
+; То же самое для чтения с реплик (порт 5001)
+mydb_ro_heavy = host=127.0.0.1 port=5001 dbname=mydb pool_size=10
+mydb_ro = host=127.0.0.1 port=5001 dbname=mydb pool_size=2
+
+[pgbouncer]
+; Значение по умолчанию для баз, у которых pool_size не указан явно
+default_pool_size = 2
+
+; Общий жёсткий потолок на реальную базу (защита 16 vCPU от перегрузки)
+max_db_connections = 25
+ 
+Как подключаются приложения:
+Основной API указывает в строке подключения имя базы mydb_rw_heavy (и свой логин api_user).
+Второстепенные воркеры указывают стандартное имя mydb_rw (и свои логины worker1, worker2...).
+Способ 2. Ограничение на уровне логинов в секции [users] (без изменения строк подключения)
+Если вы не хотите менять имена баз в строках подключения приложений (все 10 сервисов подключаются к mydb_rw), вы можете оставить в [databases] общий крупный пул, но ограничить максимальное число соединений для каждого конкретного пользователя через секцию [users].
+Пример конфигурации /etc/pgbouncer/pgbouncer.ini:
+ini
+[databases]
+; Разрешаем пулу расти до 10 соединений для любого пользователя
+mydb_rw = host=127.0.0.1 port=5000 dbname=mydb pool_size=10
+mydb_ro = host=127.0.0.1 port=5001 dbname=mydb pool_size=10
+
+[users]
+; Индивидуальные потолки соединений для конкретных логинов (на один балансировщик)
+heavy_api_user = max_user_connections=10
+billing_user = max_user_connections=8
+worker_user_1 = max_user_connections=2
+worker_user_2 = max_user_connections=2
+analytics_user = max_user_connections=3
+
+[pgbouncer]
+; Лимит по умолчанию для пользователей, не перечисленных в секции [users]
+max_user_connections = 2
+
+; Общий потолок на всю базу для защиты CPU
+max_db_connections = 25
+ 
+Какой способ выбрать?
+Способ 1 ([databases] с алиасами) лучше, если вам важны гарантированные прогретые пулы (min_pool_size) и индивидуальный reserve_pool для ключевых сервисов.
+Способ 2 ([users]) удобнее, если строки подключения в сервисах уже зашиты на одно имя базы (mydb_rw) и проще управлять квотами по именам логинов.
+После правки pgbouncer.ini примените настройки без обрыва текущих соединений:
+bash
+sudo systemctl reload pgbouncer
+ 
+Если нужно, можем разобрать:
+Как проверить текущее распределение пулов и лимитов в реальном времени через консоль PgBouncer (SHOW POOLS; и SHOW CONFIG;)
+Как настроить ротацию логов (logrotate) для PgBouncer, чтобы лог-файл не переполнил диск
+
+
+
+
+Как проверить текущее распределение пулов и лимитов в реальном времени через консоль PgBouncer (SHOW POOLS; и SHOW CONFIG;)                                                                                           Как настроить ротацию логов (logrotate) для PgBouncer, чтобы лог-файл не переполнил диск
+Проверить текущее состояние пулов и активные лимиты можно, подключившись к служебной виртуальной базе pgbouncer через обычный клиент psql и выполнив команды SHOW POOLS; и SHOW CONFIG;, а ротация логов настраивается добавлением одного конфигурационного файла в /etc/logrotate.d/pgbouncer с отправкой сигнала SIGHUP для безопасного переоткрытия файла.
+1. Проверка пулов и лимитов в реальном времени через консоль PgBouncer
+У PgBouncer нет отдельной утилиты CLI — для администрирования используется стандартный клиент psql, который подключается к виртуальной базе данных с именем pgbouncer (через локальный UNIX-сокет /var/run/postgresql).
+Шаг 1. Подключитесь к консоли
+Выполните на сервере lb1 или lb2:
+bash
+sudo -u postgres psql -p 6432 -d pgbouncer
+ 
+(Если подключаетесь по сети через TCP, укажите хост и пользователя из admin_users: psql -h 127.0.0.1 -p 6432 -U pgbouncer -d pgbouncer).
+Шаг 2. Просмотр состояния пулов (SHOW POOLS;)
+Выполните внутри консоли:
+sql
+SHOW POOLS;
+ 
+Эта команда выведет таблицу по каждой связке (database, user). На что смотреть в колонках:
+cl_active — активные клиенты (приложения), которые прямо сейчас выполняют запрос или транзакцию.
+cl_waiting — главный индикатор нехватки пула: клиенты, стоящие в очереди и ждущие свободного соединения к PostgreSQL (в идеале должно быть 0).
+sv_active — занятые серверные соединения к PostgreSQL (выполняют запросы прямо сейчас).
+sv_idle — свободные прогретые соединения в пуле, готовые мгновенно принять запрос.
+sv_used — соединения, которые недавно освободились и проходят проверку перед возвратом в sv_idle.
+maxwait — максимальное время (в секундах), которое клиент провёл в очереди ожидания.
+Шаг 3. Проверка применённых лимитов (SHOW CONFIG; и SHOW DATABASES;)
+Чтобы убедиться, что после systemctl reload pgbouncer ваши новые лимиты применились корректно:
+Проверить глобальные лимиты:
+sql
+SHOW CONFIG;
+ 
+(Чтобы не листать весь список, можно отфильтровать прямо из bash: sudo -u postgres psql -p 6432 -d pgbouncer -c "SHOW CONFIG;" | grep -E "pool_size|max_").
+Проверить персональные лимиты баз (pool_size, max_connections) и текущее число открытых коннектов (current_connections):
+sql
+SHOW DATABASES;
+ 
+Проверить персональные лимиты пользователей ([users]):
+sql
+SHOW USERS;
+ 
+Перечитать конфиг прямо из консоли (аналог systemctl reload):
+sql
+RELOAD;
+ 
+(Для выхода из консоли введите \q).
+2. Настройка ротации логов (logrotate) для PgBouncer
+При установке из официальных репозиториев пакет pgbouncer обычно создаёт базовый файл /etc/logrotate.d/pgbouncer, но при высокой нагрузке (особенно если временно включали log_connections = 1) лог может вырасти за считанные часы.
+Шаг 1. Создайте или обновите /etc/logrotate.d/pgbouncer
+Откройте файл:
+bash
+sudo nano /etc/logrotate.d/pgbouncer
+ 
+Вставьте рекомендуемую продакшен-конфигурацию:
+text
+/var/log/postgresql/pgbouncer.log {
+    # Ротировать логи ежедневно (или при достижении 100 МБ, если трафик очень высокий)
+    daily
+    maxsize 100M
+
+    # Хранить архивы за последние 14 дней
+    rotate 14
+
+    # Не выдавать ошибку, если лог-файл временно отсутствует
+    missingok
+
+    # Не ротировать пустой файл
+    notifempty
+
+    # Сжимать старые логи в .gz (экономит до 90% места на диске)
+    compress
+    # Откладывать сжатие на один цикл (удобно, чтобы вчерашний лог был доступен сразу без распаковки)
+    delaycompress
+
+    # Создавать новый пустой файл с правильными правами пользователя postgres
+    create 0640 postgres postgres
+
+    # КРИТИЧНО: отправляем процессу PgBouncer сигнал SIGHUP (kill -HUP),
+    # чтобы он закрыл старый переименованный файл и начал писать в новый без перезапуска и обрыва сессий
+    postrotate
+        /bin/kill -HUP $(cat /var/run/postgresql/pgbouncer.pid 2>/dev/null) 2>/dev/null || true
+    endscript
+}
+ 
+Шаг 2. Проверьте работу ротации вручную (тестовый прогон)
+Запустите logrotate в режиме отладки (-d), чтобы убедиться в отсутствии синтаксических ошибок:
+bash
+sudo logrotate -d /etc/logrotate.d/pgbouncer
+ 
+Если в выводе нет ошибок (error), правила будут автоматически применяться системным таймером logrotate.timer каждый день.
+Вся связка (PostgreSQL/Patroni → HAProxy → PgBouncer → Cloud NLB → Prometheus/Grafana) полностью собрана и готова к работе.
+Если захотите, могу подготовить краткий чек-лист нагрузочного и аварийного тестирования (как безопасно проверить failover мастера, падение реплик и срабатывание алертов перед запуском в продакшен). Нужен такой план?
+
+
+
+
+приведи конфиги к связке без Cloud NLB
+Для связки без Cloud NLB отказоустойчивость входной точки снова обеспечивает Keepalived (плавающий VIP 10.0.0.100), но теперь приложения подключаются по этому VIP напрямую к PgBouncer (порт 6432), который в свою очередь маршрутизирует трафик в локальный HAProxy (127.0.0.1:5000 и 5001).
+Поскольку мы убрали облачный балансировщик, также корректируются таймауты в pgbouncer.ini (больше не нужно искусственно рвать соединения каждые 240 секунд из-за лимитов AWS/Yandex NLB) и добавляется проверка самого PgBouncer в скрипт Keepalived (если на активном узле упадёт либо HAProxy, либо PgBouncer — плавающий IP мгновенно переедет на резервный сервер).
+Ниже приведены скорректированные готовые конфигурации для этой архитектуры.
+1. Схема движения трафика (без Cloud NLB)
+Приложение → VIP 10.0.0.100:6432 (Keepalived на lb1 или lb2) → PgBouncer (:6432) → Локальный HAProxy (127.0.0.1:5000 / 5001) → Ноды PostgreSQL/Patroni (pg1, pg2, pg3).
+2. Конфигурация Keepalived (/etc/keepalived/keepalived.conf)
+Главное изменение: скрипт chk_lb_stack теперь проверяет, что одновременно работают и haproxy, и pgbouncer. Если упадёт любой из них, VIP переключится на резервный сервер.
+На основном сервере lb1 (MASTER)
+text
+global_defs {
+    router_id LVS_LB_1
+    script_user root
+    enable_script_security
+}
+
+# Проверяем, что живы ОБА компонента связки: и HAProxy, и PgBouncer
+vrrp_script chk_lb_stack {
+    script "/bin/sh -c '/usr/bin/killall -0 haproxy && /usr/bin/killall -0 pgbouncer'"
+    interval 2
+    weight 2
+}
+
+vrrp_instance VI_POSTGRES {
+    state MASTER
+    interface eth0              # Замените на ваш сетевой интерфейс
+    virtual_router_id 51
+    priority 101
+    advert_int 1
+
+    # Для облачной сети (AWS / Yandex Cloud / Hetzner vSwitch) оставьте блок unicast.
+    # Для Bare-metal / VMware строки unicast_src_ip и unicast_peer можно удалить.
+    unicast_src_ip 10.0.0.10
+    unicast_peer {
+        10.0.0.11
+    }
+
+    authentication {
+        auth_type PASS
+        auth_pass VrrpPass1
+    }
+
+    virtual_ipaddress {
+        10.0.0.100/24
+    }
+
+    track_script {
+        chk_lb_stack
+    }
+}
+ 
+На резервном сервере lb2 (BACKUP)
+text
+global_defs {
+    router_id LVS_LB_2
+    script_user root
+    enable_script_security
+}
+
+vrrp_script chk_lb_stack {
+    script "/bin/sh -c '/usr/bin/killall -0 haproxy && /usr/bin/killall -0 pgbouncer'"
+    interval 2
+    weight 2
+}
+
+vrrp_instance VI_POSTGRES {
+    state BACKUP
+    interface eth0
+    virtual_router_id 51
+    priority 100
+    advert_int 1
+
+    unicast_src_ip 10.0.0.11
+    unicast_peer {
+        10.0.0.10
+    }
+
+    authentication {
+        auth_type PASS
+        auth_pass VrrpPass1
+    }
+
+    virtual_ipaddress {
+        10.0.0.100/24
+    }
+
+    track_script {
+        chk_lb_stack
+    }
+}
+ 
+3. Конфигурация HAProxy (/etc/haproxy/haproxy.cfg)
+Изменения:
+Убран фронтенд healthz на порту 8080 (он был нужен только для облачного NLB).
+Порты 5000 и 5001 привязаны строго к локальному интерфейсу 127.0.0.1, так как приложения теперь подключаются только в PgBouncer на порт 6432.
+haproxy
+global
+    log /dev/log local0
+    log /dev/log local1 notice
+    chroot /var/lib/haproxy
+    stats socket /run/haproxy/admin.sock mode 660 level admin expose-fd listeners
+    stats timeout 30s
+    user haproxy
+    group haproxy
+    daemon
+    maxconn 10000
+
+defaults
+    log     global
+    mode    tcp
+    option  tcplog
+    option  dontlognull
+    retries 3
+    timeout connect 5s
+    timeout client  1h
+    timeout server  1h
+    timeout check   2s
+
+# Веб-статистика HAProxy (доступна по реальным IP lb1/lb2 или VIP на порту 7000)
+listen stats
+    bind *:7000
+    mode http
+    stats enable
+    stats uri /stats
+    stats refresh 5s
+    stats auth admin:ChangeThisStrongPassword123!
+    no log
+
+# Точка входа для записи (слушает только локально для PgBouncer)
+frontend ft_postgres_primary
+    bind 127.0.0.1:5000
+    maxconn 5000
+    default_backend bk_postgres_primary
+
+backend bk_postgres_primary
+    option httpchk
+    http-check send meth GET uri /primary
+    http-check expect status 200
+    default-server inter 2s fall 2 rise 2 on-marked-down shutdown-sessions maxconn 1000
+    server pg1 10.0.0.1:5432 check port 8008
+    server pg2 10.0.0.2:5432 check port 8008
+    server pg3 10.0.0.3:5432 check port 8008
+
+# Точка входа для чтения (слушает только локально для PgBouncer + фолбэк на мастер)
+frontend ft_postgres_replicas
+    bind 127.0.0.1:5001
+    maxconn 5000
+    acl no_replicas nbsrv(bk_postgres_replicas) lt 1
+    use_backend bk_postgres_primary if no_replicas
+    default_backend bk_postgres_replicas
+
+backend bk_postgres_replicas
+    balance leastconn
+    option httpchk
+    http-check send meth GET uri /replica?lag=16MB
+    http-check expect status 200
+    default-server inter 2s fall 2 rise 2 on-marked-down shutdown-sessions maxconn 1000
+    server pg1 10.0.0.1:5432 check port 8008
+    server pg2 10.0.0.2:5432 check port 8008
+    server pg3 10.0.0.3:5432 check port 8008
+
+# Встроенный Prometheus Exporter для HAProxy
+frontend prometheus
+    bind *:8405
+    mode http
+    http-request use-service prometheus-exporter if { path /metrics }
+    no log
+ 
+4. Конфигурация PgBouncer (/etc/pgbouncer/pgbouncer.ini)
+Изменения:
+Увеличены server_lifetime (до 3600 сек) и server_idle_timeout (до 600 сек), так как облачный NLB больше не обрывает соединения по таймауту простоя.
+Сохранены рассчитанные лимиты под 16 vCPU / 128 ГБ ОЗУ и 10 пользователей.
+ini
+[databases]
+; Запись -> локальный HAProxy Primary
+mydb_rw = host=127.0.0.1 port=5000 dbname=mydb
+
+; Чтение -> локальный HAProxy Replicas
+mydb_ro = host=127.0.0.1 port=5001 dbname=mydb
+
+[pgbouncer]
+listen_addr = 0.0.0.0
+listen_port = 6432
+unix_socket_dir = /var/run/postgresql
+logfile = /var/log/postgresql/pgbouncer.log
+pidfile = /var/run/postgresql/pgbouncer.pid
+
+auth_type = scram-sha-256
+auth_file = /etc/pgbouncer/userlist.txt
+admin_users = postgres, pgbouncer
+stats_users = stats_user
+
+; Режим пулинга + встроенная поддержка prepared statements (PgBouncer 1.21+)
+pool_mode = transaction
+max_prepared_statements = 200
+
+; Лимиты под 16 vCPU / 128 ГБ ОЗУ и 10 разных логинов (на каждый узел lb1/lb2)
+max_client_conn = 5000
+default_pool_size = 5
+min_pool_size = 1
+reserve_pool_size = 3
+reserve_pool_timeout = 2
+max_db_connections = 25
+max_user_connections = 10
+
+; Стандартные продакшен-таймауты (без костылей под Cloud NLB)
+tcp_keepalive = 1
+tcp_keepidle = 60
+tcp_keepintvl = 10
+tcp_keepcnt = 3
+server_lifetime = 3600
+server_idle_timeout = 600
+query_wait_timeout = 30
+
+; Быстрое переподключение при смене мастера в Patroni
+server_login_retry = 1
+server_reset_query = DISCARD ALL
+
+log_connections = 0
+log_disconnections = 0
+log_pooler_errors = 1
+ 
+5. Итоговые точки подключения и файрвол (UFW)
+Строки подключения для приложений (через VIP 10.0.0.100):
+Запись: postgresql://app_user:pass@10.0.0.100:6432/mydb_rw
+Чтение: postgresql://app_user:pass@10.0.0.100:6432/mydb_ro
+Обновлённые правила UFW на lb1 и lb2 (порты 5000 и 5001 наружу открывать больше не нужно):
+bash
+sudo ufw default deny incoming
+sudo ufw default allow outgoing
+sudo ufw allow 22/tcp
+# Открываем только порт PgBouncer (6432) для подсети приложений
+sudo ufw allow from 10.0.0.0/24 to any port 6432 proto tcp
+# Статистика HAProxy (7000) для админа
+sudo ufw allow from 10.0.0.50 to any port 7000 proto tcp
+# Экспортеры HAProxy (8405) и PgBouncer (9127) для сервера Prometheus
+sudo ufw allow from 10.0.0.20 to any port 8405 proto tcp
+sudo ufw allow from 10.0.0.20 to any port 9127 proto tcp
+# VRRP между lb1 и lb2 (на lb2 указать IP lb1: 10.0.0.10)
+sudo ufw allow from 10.0.0.11 proto vrrp
+sudo ufw enable
+ 
+Нужен ли краткий чек-лист аварийного тестирования (как пошагово проверить переключение VIP при падении PgBouncer/HAProxy и failover лидера Patroni перед запуском в продакшен)?
+
+
+
+
+приведи конфиги с пояснениями каждой строки к связке без Cloud NLB
+Ниже приведены полные конфигурации для связки без Cloud NLB (Keepalived + PgBouncer + HAProxy + Rsyslog) с подробным построчным объяснением каждой директивы.
+В этой архитектуре приложения подключаются к плавающему IP 10.0.0.100:6432 (PgBouncer), который направляет запросы в локальный HAProxy (127.0.0.1:5000 для записи и 127.0.0.1:5001 для чтения).
+1. Конфигурация Keepalived (/etc/keepalived/keepalived.conf)
+1.1. Основной сервер lb1 (10.0.0.10 — MASTER)
+text
+# Глобальные настройки службы Keepalived
+global_defs {
+    # Уникальное имя этого сервера в логах и VRRP-пакетах
+    router_id LVS_LB_1
+    # Пользователь ОС, от имени которого запускаются скрипты проверки
+    script_user root
+    # Включает строгую проверку прав доступа к скриптам (требование безопасности)
+    enable_script_security
+}
+
+# Описание проверки здоровья обоих сервисов связки (HAProxy и PgBouncer)
+vrrp_script chk_lb_stack {
+    # Команда проверяет, что запущены ОБА процесса: и haproxy, и pgbouncer.
+    # Если упадет хотя бы один из них, команда вернет ошибку, и VIP переедет на резервный узел.
+    script "/bin/sh -c '/usr/bin/killall -0 haproxy && /usr/bin/killall -0 pgbouncer'"
+    # Запускать эту проверку каждые 2 секунды
+    interval 2
+    # При успешной проверке добавлять +2 к приоритету узла (при сбое приоритет упадет на 2)
+    weight 2
+}
+
+# Настройка виртуального роутера (VRRP)
+vrrp_instance VI_POSTGRES {
+    # Начальная роль узла (MASTER — основной владелец плавающего IP)
+    state MASTER
+    # Имя сетевого интерфейса, на который будет назначен VIP (проверить через ip -br a)
+    interface eth0
+    # Идентификатор группы VRRP (от 1 до 255). Должен быть одинаковым на lb1 и lb2
+    virtual_router_id 51
+    # Базовый приоритет узла (у MASTER должен быть выше, чем у BACKUP)
+    priority 101
+    # Интервал отправки сигналов «я жив» (в секундах) от мастера к резервному узлу
+    advert_int 1
+
+    # Реальный внутренний IP-адрес ЭТОГО сервера (lb1).
+    # Используется для работы VRRP в режиме Unicast (обязательно для облачных сетей;
+    # для Bare-metal / VMware строки unicast_src_ip и unicast_peer можно удалить).
+    unicast_src_ip 10.0.0.10
+    # Список реальных IP-адресов ОСТАЛЬНЫХ балансировщиков (lb2)
+    unicast_peer {
+        10.0.0.11
+    }
+
+    # Аутентификация между узлами Keepalived, чтобы посторонние машины не перехватили VIP
+    authentication {
+        # Тип проверки (по паролю)
+        auth_type PASS
+        # Общий пароль (строго до 8 символов, должен совпадать на обоих узлах)
+        auth_pass VrrpPass1
+    }
+
+    # Плавающий IP-адрес (VIP), который будет автоматически перемещаться между lb1 и lb2
+    virtual_ipaddress {
+        10.0.0.100/24
+    }
+
+    # Привязка скрипта проверки chk_lb_stack к судьбе плавающего IP
+    track_script {
+        chk_lb_stack
+    }
+}
+ 
+1.2. Резервный сервер lb2 (10.0.0.11 — BACKUP)
+(Отличается от lb1 только именем роутера, начальным состоянием, приоритетом и обменом адресов в unicast).
+text
+global_defs {
+    # Уникальное имя второго узла
+    router_id LVS_LB_2
+    script_user root
+    enable_script_security
+}
+
+vrrp_script chk_lb_stack {
+    script "/bin/sh -c '/usr/bin/killall -0 haproxy && /usr/bin/killall -0 pgbouncer'"
+    interval 2
+    weight 2
+}
+
+vrrp_instance VI_POSTGRES {
+    # Начальная роль узла (BACKUP — ждет в резерве и подхватывает VIP при падении lb1)
+    state BACKUP
+    interface eth0
+    virtual_router_id 51
+    # Приоритет ниже, чем на lb1 (100 < 101)
+    priority 100
+    advert_int 1
+
+    # Реальный IP второго сервера (lb2)
+    unicast_src_ip 10.0.0.11
+    # Реальный IP первого сервера (lb1)
+    unicast_peer {
+        10.0.0.10
+    }
+
+    authentication {
+        auth_type PASS
+        auth_pass VrrpPass1
+    }
+
+    virtual_ipaddress {
+        10.0.0.100/24
+    }
+
+    track_script {
+        chk_lb_stack
+    }
+}
+ 
+2. Конфигурация PgBouncer (/etc/pgbouncer/pgbouncer.ini)
+(Одинакова на обоих узлах lb1 и lb2).
+ini
+# ==============================================================================
+# СЕКЦИЯ DATABASES: Маршрутизация виртуальных баз в локальный HAProxy
+# ==============================================================================
+[databases]
+; Виртуальная база для записи -> подключается к локальному HAProxy на порт 5000 (Primary)
+mydb_rw = host=127.0.0.1 port=5000 dbname=mydb
+
+; Виртуальная база для чтения -> подключается к локальному HAProxy на порт 5001 (Replicas)
+mydb_ro = host=127.0.0.1 port=5001 dbname=mydb
+
+# ==============================================================================
+# СЕКЦИЯ PGBOUNCER: Основные параметры пулера и лимиты
+# ==============================================================================
+[pgbouncer]
+; Слушать все сетевые интерфейсы (включая плавающий VIP 10.0.0.100)
+listen_addr = 0.0.0.0
+; Порт, на который подключаются приложения
+listen_port = 6432
+; Директория для локального UNIX-сокета (используется для входа в консоль через psql)
+unix_socket_dir = /var/run/postgresql
+; Путь к основному файлу логов PgBouncer
+logfile = /var/log/postgresql/pgbouncer.log
+; Путь к PID-файлу (используется при ротации логов через logrotate)
+pidfile = /var/run/postgresql/pgbouncer.pid
+
+; Метод проверки паролей клиентов (современный стандарт PostgreSQL)
+auth_type = scram-sha-256
+; Файл со списком разрешенных пользователей и их хэшами паролей
+auth_file = /etc/pgbouncer/userlist.txt
+; Пользователи с полными правами управления консолью PgBouncer
+admin_users = postgres, pgbouncer
+; Пользователь с правами только на чтение статистики (для pgbouncer_exporter)
+stats_users = stats_user
+
+; Режим пулинга: transaction — серверный коннект выдается клиенту только на время транзакции
+pool_mode = transaction
+; Встроенный кэш подготовленных запросов (PgBouncer 1.21+) для работы без правки кода приложений
+max_prepared_statements = 200
+
+; Максимальное число одновременных клиентских подключений от приложений к одному PgBouncer
+max_client_conn = 5000
+; Базовый размер пула соединений к БД на каждую пару (база + пользователь)
+default_pool_size = 5
+; Минимальное число прогретых соединений на пару (база + пользователь), которые не закрываются в простое
+min_pool_size = 1
+; Дополнительные резервные соединения, которые выдаются при резком скачке нагрузки
+reserve_pool_size = 3
+; Через сколько секунд ожидания в очереди активировать резервный пул
+reserve_pool_timeout = 2
+; Жесткий потолок соединений на всю реальную базу с одного узла lb (защита 16 vCPU от перегрузки)
+max_db_connections = 25
+; Максимальное число соединений для одного конкретного логина (защита от монополизации пула одним сервисом)
+max_user_connections = 10
+
+; Включить отправку системных TCP Keepalive-пакетов для обнаружения «мертвых» сетевых разрывов
+tcp_keepalive = 1
+; Начинать проверку тихого соединения через 60 секунд простоя
+tcp_keepidle = 60
+; Повторять проверочные пакеты каждые 10 секунд
+tcp_keepintvl = 10
+; Разорвать соединение после 3 неудачных проверок подряд
+tcp_keepcnt = 3
+; Максимальное время жизни одного серверного соединения к PostgreSQL (1 час)
+server_lifetime = 3600
+; Закрывать лишние простаивающие соединения с БД через 10 минут бездействия
+server_idle_timeout = 600
+; Максимальное время ожидания свободного слота в очереди (после этого клиент получит ошибку таймаута)
+query_wait_timeout = 30
+
+; Ждать всего 1 секунду перед повторной попыткой входа в БД после обрыва (ускоряет восстановление при failover)
+server_login_retry = 1
+; Очищать состояние сессии (временные таблицы, переменные) перед передачей соединения другому клиенту
+server_reset_query = DISCARD ALL
+
+; Не записывать в лог каждое успешное подключение клиента (экономит диск и CPU)
+log_connections = 0
+; Не записывать в лог каждое штатное отключение клиента
+log_disconnections = 0
+; Обязательно логировать ошибки пулера и сбои подключения к PostgreSQL
+log_pooler_errors = 1
+ 
+3. Конфигурация HAProxy (/etc/haproxy/haproxy.cfg)
+(Одинакова на обоих узлах lb1 и lb2).
+haproxy
+# ==============================================================================
+# СЕКЦИЯ GLOBAL: Системные настройки процесса HAProxy
+# ==============================================================================
+global
+    # Отправлять все рабочие логи в rsyslog в канал local0
+    log /dev/log local0
+    # Отправлять важные системные события (смена статуса нод БД) в канал local1
+    log /dev/log local1 notice
+    # Изолировать процесс в пустой директории для безопасности
+    chroot /var/lib/haproxy
+    # Создать административный сокет для управления «на лету» без перезапуска
+    stats socket /run/haproxy/admin.sock mode 660 level admin expose-fd listeners
+    # Таймаут неактивности при подключении к сокету управления
+    stats timeout 30s
+    # Работать от имени непривилегированного пользователя haproxy
+    user haproxy
+    group haproxy
+    # Запускать в фоновом режиме (демон)
+    daemon
+    # Глобальный лимит одновременных соединений на весь процесс HAProxy
+    maxconn 10000
+
+# ==============================================================================
+# СЕКЦИЯ DEFAULTS: Базовые настройки для всех фронтендов и бэкендов
+# ==============================================================================
+defaults
+    # Наследовать параметры логирования из секции global
+    log     global
+    # Работать на уровне TCP (передача сырого бинарного трафика PostgreSQL)
+    mode    tcp
+    # Включить подробное логирование TCP-сессий (длительность, байты, флаги закрытия)
+    option  tcplog
+    # Не писать в лог пустые проверки портов без передачи данных
+    option  dontlognull
+    # Число попыток переподключения к серверу БД при сетевом сбое
+    retries 3
+    # Максимальное время ожидания установки TCP-соединения с нодой БД
+    timeout connect 5s
+    # Максимальное время простоя клиента (локального PgBouncer)
+    timeout client  1h
+    # Максимальное время ожидания ответа от сервера PostgreSQL
+    timeout server  1h
+    # Максимальное время ожидания ответа от API Patroni при проверке здоровья
+    timeout check   2s
+
+# ==============================================================================
+# СЕКЦИЯ STATS: Веб-панель мониторинга HAProxy (порт 7000)
+# ==============================================================================
+listen stats
+    # Слушать порт 7000 на всех интерфейсах
+    bind *:7000
+    # Переключиться в режим HTTP для отображения веб-страницы
+    mode http
+    # Включить страницу статистики
+    stats enable
+    # Адрес страницы в браузере (http://10.0.0)
+    stats uri /stats
+    # Автообновление страницы каждые 5 секунд
+    stats refresh 5s
+    # Логин и пароль для входа в панель (замените на свои!)
+    stats auth admin:ChangeThisStrongPassword123!
+    # Не записывать заходы в веб-панель в общий лог
+    no log
+
+# ==============================================================================
+# ТОЧКА ВХОДА 1: Запись (слушает ТОЛЬКО локально для PgBouncer) -> 127.0.0.1:5000
+# ==============================================================================
+frontend ft_postgres_primary
+    # Принимать подключения только с локального интерфейса (от PgBouncer)
+    bind 127.0.0.1:5000
+    # Максимум соединений на этот фронтенд
+    maxconn 5000
+    # Перенаправлять весь трафик в пул мастеров
+    default_backend bk_postgres_primary
+
+backend bk_postgres_primary
+    # Включить проверку здоровья серверов через HTTP
+    option httpchk
+    # Опрашивать эндпоинт /primary в Patroni (отвечает 200 OK только на текущем лидере)
+    http-check send meth GET uri /primary
+    # Считать узел активным (UP) только при получении HTTP 200
+    http-check expect status 200
+    # Параметры проверки: раз в 2 сек, 2 сбоя = DOWN, 2 успеха = UP;
+    # при падении мастера мгновенно рвать старые сессии (on-marked-down shutdown-sessions)
+    default-server inter 2s fall 2 rise 2 on-marked-down shutdown-sessions maxconn 1000
+    # Узлы кластера PostgreSQL (порт БД 5432, проверка здоровья через API Patroni на порту 8008)
+    server pg1 10.0.0.1:5432 check port 8008
+    server pg2 10.0.0.2:5432 check port 8008
+    server pg3 10.0.0.3:5432 check port 8008
+
+# ==============================================================================
+# ТОЧКА ВХОДА 2: Чтение (слушает ТОЛЬКО локально для PgBouncer) -> 127.0.0.1:5001
+# ==============================================================================
+frontend ft_postgres_replicas
+    # Принимать подключения только с локального интерфейса (от PgBouncer)
+    bind 127.0.0.1:5001
+    # Максимум соединений на этот фронтенд
+    maxconn 5000
+    # Условие (ACL): истинно, если количество живых серверов в пуле реплик меньше 1 (равно 0)
+    acl no_replicas nbsrv(bk_postgres_replicas) lt 1
+    # Если все реплики упали или отстали по lag — перенаправить чтение на мастер
+    use_backend bk_postgres_primary if no_replicas
+    # В штатном режиме отправлять трафик в пул реплик
+    default_backend bk_postgres_replicas
+
+backend bk_postgres_replicas
+    # Балансировать запросы на реплику с наименьшим числом активных соединений
+    balance leastconn
+    # Включить проверку здоровья через HTTP
+    option httpchk
+    # Опрашивать /replica с проверкой отставания WAL не более 16 МБ
+    http-check send meth GET uri /replica?lag=16MB
+    # Считать реплику готовой к чтению только при ответе HTTP 200
+    http-check expect status 200
+    # Параметры проверок и мгновенного разрыва зависших сессий при отставании реплики
+    default-server inter 2s fall 2 rise 2 on-marked-down shutdown-sessions maxconn 1000
+    server pg1 10.0.0.1:5432 check port 8008
+    server pg2 10.0.0.2:5432 check port 8008
+    server pg3 10.0.0.3:5432 check port 8008
+
+# ==============================================================================
+# СЕКЦИЯ PROMETHEUS: Встроенный экспортер метрик HAProxy -> Порт 8405
+# ==============================================================================
+frontend prometheus
+    # Слушать порт 8405 для опроса сервером Prometheus
+    bind *:8405
+    # Использовать режим HTTP
+    mode http
+    # Отдавать метрики встроенным модулем по пути /metrics
+    http-request use-service prometheus-exporter if { path /metrics }
+    # Не записывать регулярные опросы от Prometheus в общий лог
+    no log
+ 
+4. Конфигурация Rsyslog (/etc/rsyslog.d/49-haproxy.conf)
+(Одинакова на обоих узлах lb1 и lb2).
+text
+# Создает UNIX-сокет внутри изолированной директории (chroot) HAProxy
+$AddUnixListenSocket /var/lib/haproxy/dev/log
+
+# Записывает все логи из канала local0 (сессии) в файл haproxy.log с буферизацией (-)
+local0.* -/var/log/haproxy.log
+
+# Записывает важные события из канала local1 (смена лидера/падение нод) в отдельный файл
+local1.notice -/var/log/haproxy-admin.log
+
+# Останавливает дальнейшую обработку этих сообщений, чтобы они не дублировались в /var/log/syslog
+& stop
+ 
+Нужен ли краткий чек-лист аварийного тестирования (как безопасно проверить переключение VIP при падении PgBouncer/HAProxy и failover лидера Patroni перед запуском в продакшен)?
+
+
+
+
+приведи конфиги с пояснениями каждой строки к связке без Cloud NLB    -    связка (PostgreSQL/Patroni → HAProxy → PgBouncer  → Prometheus/Grafana)
+Ниже представлен полный комплект готовых продакшен-конфигураций для всей связки без облачного балансировщика (PostgreSQL/Patroni → HAProxy → PgBouncer → Keepalived → Prometheus/Grafana) с подробным построчным пояснением каждого параметра.
+В этой архитектуре:
+Приложения подключаются к плавающему VIP 10.0.0.100:6432 (PgBouncer).
+Keepalived держит VIP на активном балансировщике (lb1) и переключает его на резервный (lb2), если на узле упадёт либо PgBouncer, либо HAProxy.
+PgBouncer управляет пулами соединений и перенаправляет запросы в локальный HAProxy (127.0.0.1:5000 для записи и 127.0.0.1:5001 для чтения).
+HAProxy опрашивает REST API Patroni (порт 8008) и направляет трафик на актуальный Primary или свежие Replicas.
+Prometheus собирает метрики с HAProxy (8405), PgBouncer (9127) и Patroni (8008).
+1. Конфигурация Patroni (на узлах БД pg1, pg2, pg3)
+Файл: /etc/patroni/patroni.yml (пример для первой ноды pg1 10.0.0.1; на pg2 и pg3 меняются только name, listen, connect_address).
+yaml
+# Имя кластера в системе координации (etcd/Consul) — должно совпадать на всех нодах БД
+scope: postgres-cluster
+# Пространство имен в etcd
+namespace: /db/
+# Уникальное имя текущего узла (на pg2 указать pg2, на pg3 — pg3)
+name: pg1
+
+# Настройки встроенного REST API Patroni (именно его опрашивает HAProxy и Prometheus)
+restapi:
+  # Слушать на всех сетевых интерфейсах на порту 8008
+  listen: 0.0.0.0:8008
+  # Адрес, по которому другие ноды и HAProxy могут обращаться к API этого узла
+  connect_address: 10.0.0.1:8008
+
+# Подключение к кластеру etcd (хранилище состояния и блокировок лидера)
+etcd3:
+  hosts: 10.0.0.21:2379,10.0.0.22:2379,10.0.0.23:2379
+
+# Глобальные параметры кластера, записываемые в etcd при инициализации
+bootstrap:
+  dcs:
+    # Время жизни блокировки лидера (TTL) в секундах (если мастер зависнет, через 30с начнутся выборы)
+    ttl: 30
+    # Как часто (в секундах) Patroni проверяет состояние PostgreSQL и обновляет блокировку
+    loop_wait: 10
+    # Таймаут на выполнение операций рестарта/переключения
+    retry_timeout: 10
+    # Максимально допустимое отставание реплики (в байтах) для участия в выборах нового мастера (16 МБ)
+    maximum_lag_on_failover: 16777216
+    # Параметры самого PostgreSQL (рассчитаны под сервер 16 vCPU / 128 ГБ ОЗУ)
+    postgresql:
+      use_pg_rewind: true
+      use_slots: true
+      parameters:
+        # Максимум соединений к БД (с запасом под пулы двух PgBouncer + репликация и админы)
+        max_connections: 250
+        # 25% от 128 ГБ ОЗУ — основной кэш страниц в памяти PostgreSQL
+        shared_buffers: 32GB
+        # 75% от 128 ГБ ОЗУ — оценка доступного кэша (ОС + shared_buffers) для планировщика запросов
+        effective_cache_size: 96GB
+        # Память на сортировки и хэши в одной операции
+        work_mem: 64MB
+        # Память для операций обслуживания (VACUUM, CREATE INDEX)
+        maintenance_work_mem: 2GB
+        # Оптимизация под быстрые NVMe/SSD диски
+        random_page_cost: 1.1
+        effective_io_concurrency: 200
+
+# Локальные настройки запуска экземпляра PostgreSQL на этой ноде
+postgresql:
+  # Порт, на котором PostgreSQL принимает клиентские подключения (от HAProxy)
+  listen: 0.0.0.0:5432
+  # IP и порт этого узла для подключения реплик и балансировщиков
+  connect_address: 10.0.0.1:5432
+  # Директория файлов базы данных
+  data_dir: /var/lib/postgresql/16/main
+  # Путь к исполняемым файлам PostgreSQL
+  bin_dir: /usr/lib/postgresql/16/bin
+  # Учетные данные для репликации и суперпользователя
+  authentication:
+    replication:
+      username: replicator
+      password: StrongReplPassword123!
+    superuser:
+      username: postgres
+      password: StrongSuperPassword123!
+ 
+2. Конфигурация HAProxy (на балансировщиках lb1 и lb2)
+Файл: /etc/haproxy/haproxy.cfg (полностью идентичен на lb1 и lb2).
+haproxy
+# Системные настройки процесса HAProxy
+global
+    # Отправлять все рабочие логи в rsyslog в канал local0
+    log /dev/log local0
+    # Отправлять важные системные события (смена статуса нод БД) в канал local1
+    log /dev/log local1 notice
+    # Изолировать процесс в пустой папке для защиты от взлома
+    chroot /var/lib/haproxy
+    # Создать сокет для управления без перезапуска (mode 660 — доступ группе, level admin — полные права,
+    # expose-fd listeners — сохранение открытых портов при бесшовном reload)
+    stats socket /run/haproxy/admin.sock mode 660 level admin expose-fd listeners
+    # Таймаут бездействия при подключении к сокету управления
+    stats timeout 30s
+    # Сбросить права root и работать от непривилегированного пользователя haproxy
+    user haproxy
+    group haproxy
+    # Запустить в фоновом режиме (демон)
+    daemon
+    # Глобальный лимит одновременных TCP-соединений на весь процесс
+    maxconn 10000
+
+# Базовые параметры для всех фронтендов и бэкендов
+defaults
+    # Наследовать настройки логирования из global
+    log     global
+    # Работать на уровне TCP (передача сырого бинарного трафика PostgreSQL)
+    mode    tcp
+    # Включить подробное логирование сессий (длительность, байты, флаги обрыва)
+    option  tcplog
+    # Не записывать в лог пустые проверки портов от систем мониторинга
+    option  dontlognull
+    # Число попыток переподключения к ноде БД при сетевом сбое
+    retries 3
+    # Максимальное время ожидания установки TCP-соединения с нодой БД
+    timeout connect 5s
+    # Максимальное время простоя клиента (локального PgBouncer)
+    timeout client  1h
+    # Максимальное время ожидания ответа от PostgreSQL
+    timeout server  1h
+    # Максимальное время ожидания ответа от API Patroni при проверке здоровья
+    timeout check   2s
+
+# Веб-статистика HAProxy (http://10.0.0)
+listen stats
+    # Слушать порт 7000 на всех интерфейсах
+    bind *:7000
+    # Переключиться в режим HTTP для отображения веб-панели
+    mode http
+    # Включить страницу статистики
+    stats enable
+    # Путь к панели в браузере
+    stats uri /stats
+    # Автообновление страницы каждые 5 секунд
+    stats refresh 5s
+    # Логин и пароль для входа (замените на свои!)
+    stats auth admin:ChangeThisStrongPassword123!
+    # Не записывать заходы в панель в общий лог
+    no log
+
+# Точка входа 1: Запись (слушает ТОЛЬКО локально для PgBouncer) -> 127.0.0.1:5000
+frontend ft_postgres_primary
+    # Принимать подключения только с локального интерфейса от PgBouncer
+    bind 127.0.0.1:5000
+    # Максимум соединений на этот фронтенд
+    maxconn 5000
+    # Направлять весь трафик в пул мастеров
+    default_backend bk_postgres_primary
+
+backend bk_postgres_primary
+    # Включить проверку здоровья серверов по протоколу HTTP
+    option httpchk
+    # Опрашивать эндпоинт /primary в Patroni (отдает 200 OK только на текущем лидере)
+    http-check send meth GET uri /primary
+    # Считать узел активным (UP) только при получении HTTP 200
+    http-check expect status 200
+    # Параметры проверки: раз в 2 сек, 2 сбоя = DOWN, 2 успеха = UP;
+    # при падении мастера мгновенно разрывать старые сессии (on-marked-down shutdown-sessions)
+    default-server inter 2s fall 2 rise 2 on-marked-down shutdown-sessions maxconn 1000
+    # Узлы кластера БД (порт 5432 для трафика, порт 8008 для опроса API Patroni)
+    server pg1 10.0.0.1:5432 check port 8008
+    server pg2 10.0.0.2:5432 check port 8008
+    server pg3 10.0.0.3:5432 check port 8008
+
+# Точка входа 2: Чтение (слушает ТОЛЬКО локально для PgBouncer) -> 127.0.0.1:5001
+frontend ft_postgres_replicas
+    # Принимать подключения только с локального интерфейса от PgBouncer
+    bind 127.0.0.1:5001
+    # Максимум соединений на этот фронтенд
+    maxconn 5000
+    # Условие (ACL): истинно, если живых реплик в пуле осталось меньше 1 (то есть 0)
+    acl no_replicas nbsrv(bk_postgres_replicas) lt 1
+    # Если все реплики упали или отстали по lag — перенаправить чтение на мастер
+    use_backend bk_postgres_primary if no_replicas
+    # В штатном режиме отправлять трафик в пул реплик
+    default_backend bk_postgres_replicas
+
+backend bk_postgres_replicas
+    # Балансировать запросы на реплику с наименьшим числом активных соединений
+    balance leastconn
+    # Включить HTTP-проверку здоровья
+    option httpchk
+    # Опрашивать /replica с учетом отставания WAL не более 16 МБ
+    http-check send meth GET uri /replica?lag=16MB
+    # Считать реплику готовой к работе только при ответе HTTP 200
+    http-check expect status 200
+    # Аналогичные параметры проверок и принудительного сброса зависших сессий
+    default-server inter 2s fall 2 rise 2 on-marked-down shutdown-sessions maxconn 1000
+    server pg1 10.0.0.1:5432 check port 8008
+    server pg2 10.0.0.2:5432 check port 8008
+    server pg3 10.0.0.3:5432 check port 8008
+
+# Встроенный Prometheus Exporter для HAProxy -> Порт 8405
+frontend prometheus
+    # Слушать порт 8405 для опроса сервером Prometheus
+    bind *:8405
+    # Использовать режим HTTP
+    mode http
+    # Отдавать метрики встроенным модулем по пути /metrics
+    http-request use-service prometheus-exporter if { path /metrics }
+    # Не записывать регулярные запросы Prometheus в общий лог
+    no log
+ 
+3. Конфигурация PgBouncer (на балансировщиках lb1 и lb2)
+Файл: /etc/pgbouncer/pgbouncer.ini (полностью идентичен на lb1 и lb2).
+ini
+# Маршрутизация виртуальных баз в локальный HAProxy
+[databases]
+; Виртуальная база для записи -> подключается к локальному HAProxy на порт 5000 (Primary)
+mydb_rw = host=127.0.0.1 port=5000 dbname=mydb
+
+; Виртуальная база для чтения -> подключается к локальному HAProxy на порт 5001 (Replicas)
+mydb_ro = host=127.0.0.1 port=5001 dbname=mydb
+
+# Основные параметры пулера и лимиты
+[pgbouncer]
+; Слушать все сетевые интерфейсы (включая плавающий VIP 10.0.0.100)
+listen_addr = 0.0.0.0
+; Порт, на который подключаются приложения
+listen_port = 6432
+; Директория для локального UNIX-сокета (используется для входа в консоль через psql)
+unix_socket_dir = /var/run/postgresql
+; Путь к основному файлу логов PgBouncer
+logfile = /var/log/postgresql/pgbouncer.log
+; Путь к PID-файлу (нужен для ротации логов через logrotate)
+pidfile = /var/run/postgresql/pgbouncer.pid
+
+; Метод проверки паролей клиентов
+auth_type = scram-sha-256
+; Файл со списком разрешенных логинов и их SCRAM-хэшами из pg_shadow
+auth_file = /etc/pgbouncer/userlist.txt
+; Пользователи с правами администратора консоли PgBouncer
+admin_users = postgres, pgbouncer
+; Пользователь только для чтения статистики (используется pgbouncer_exporter)
+stats_users = stats_user
+
+; Режим пулинга: transaction — соединение с БД выдается клиенту только на время транзакции
+pool_mode = transaction
+; Встроенный кэш подготовленных запросов (PgBouncer 1.21+) для работы без правки кода приложений
+max_prepared_statements = 200
+
+; Максимальное число клиентских подключений от приложений к одному PgBouncer
+max_client_conn = 5000
+; Базовый размер пула соединений к БД на каждую пару (база + пользователь)
+default_pool_size = 5
+; Минимальное число прогретых соединений, которые держатся открытыми всегда
+min_pool_size = 1
+; Дополнительные резервные соединения, выдаваемые при резком скачке нагрузки
+reserve_pool_size = 3
+; Через сколько секунд ожидания в очереди активировать резервный пул
+reserve_pool_timeout = 2
+; Жесткий потолок соединений на всю реальную базу с одного узла lb (защита 16 vCPU от перегрузки)
+max_db_connections = 25
+; Максимальное число соединений для одного конкретного логина (защита от монополизации пула)
+max_user_connections = 10
+
+; Включить отправку системных TCP Keepalive-пакетов для обнаружения сетевых обрывов
+tcp_keepalive = 1
+; Начинать проверку тихого соединения через 60 секунд простоя
+tcp_keepidle = 60
+; Повторять проверочные пакеты каждые 10 секунд
+tcp_keepintvl = 10
+; Разорвать соединение после 3 неудачных проверок подряд
+tcp_keepcnt = 3
+; Максимальное время жизни одного серверного соединения к PostgreSQL (1 час)
+server_lifetime = 3600
+; Закрывать лишние простаивающие соединения с БД через 10 минут бездействия
+server_idle_timeout = 600
+; Максимальное время ожидания свободного слота в очереди до выдачи ошибки таймаута клиенту
+query_wait_timeout = 30
+
+; Ждать 1 секунду перед повторной попыткой входа в БД после обрыва (ускоряет восстановление при failover)
+server_login_retry = 1
+; Очищать состояние сессии (временные таблицы, переменные) перед передачей коннекта другому клиенту
+server_reset_query = DISCARD ALL
+
+; Не логировать каждое успешное подключение клиента (экономит диск и CPU)
+log_connections = 0
+; Не логировать каждое штатное отключение клиента
+log_disconnections = 0
+; Обязательно логировать ошибки пулера и сбои подключения к PostgreSQL
+log_pooler_errors = 1
+ 
+4. Конфигурация Keepalived (на балансировщиках lb1 и lb2)
+Файл: /etc/keepalived/keepalived.conf (на lb1 — MASTER, на lb2 — BACKUP).
+text
+# Глобальные настройки службы Keepalived
+global_defs {
+    # Уникальное имя этого сервера (на lb2 указать LVS_LB_2)
+    router_id LVS_LB_1
+    # Пользователь ОС, от имени которого запускаются скрипты проверки
+    script_user root
+    # Включает строгую проверку прав доступа к скриптам
+    enable_script_security
+}
+
+# Проверка здоровья обоих сервисов связки (HAProxy и PgBouncer)
+vrrp_script chk_lb_stack {
+    # Проверяет, что запущены ОБА процесса: и haproxy, и pgbouncer.
+    # При падении любого из них VIP автоматически переедет на резервный узел.
+    script "/bin/sh -c '/usr/bin/killall -0 haproxy && /usr/bin/killall -0 pgbouncer'"
+    # Запускать проверку каждые 2 секунды
+    interval 2
+    # При успехе добавлять +2 к приоритету узла (при сбое приоритет упадет на 2)
+    weight 2
+}
+
+# Настройка виртуального роутера (VRRP)
+vrrp_instance VI_POSTGRES {
+    # Начальная роль узла (на lb1 — MASTER, на lb2 — BACKUP)
+    state MASTER
+    # Имя сетевого интерфейса для назначения VIP (проверить через ip -br a)
+    interface eth0
+    # Идентификатор группы VRRP (1-255), одинаковый на lb1 и lb2
+    virtual_router_id 51
+    # Базовый приоритет узла (на lb1 — 101, на lb2 — 100)
+    priority 101
+    # Интервал отправки сигналов «я жив» (в секундах)
+    advert_int 1
+
+    # Режим Unicast: реальный IP текущего сервера (на lb2 указать 10.0.0.11).
+    # Для Bare-metal / VMware строки unicast_src_ip и unicast_peer можно удалить.
+    unicast_src_ip 10.0.0.10
+    # Реальный IP соседнего балансировщика (на lb2 указать 10.0.0.10)
+    unicast_peer {
+        10.0.0.11
+    }
+
+    # Аутентификация между узлами Keepalived
+    authentication {
+        # Тип проверки (по паролю)
+        auth_type PASS
+        # Общий пароль (строго до 8 символов, одинаковый на обоих узлах)
+        auth_pass VrrpPass1
+    }
+
+    # Плавающий IP-адрес (VIP), на который подключаются приложения (порт 6432)
+    virtual_ipaddress {
+        10.0.0.100/24
+    }
+
+    # Привязка скрипта проверки chk_lb_stack к судьбе плавающего IP
+    track_script {
+        chk_lb_stack
+    }
+}
+ 
+5. Конфигурация Prometheus (на сервере мониторинга)
+Файл: /etc/prometheus/prometheus.yml (объединяет сбор метрик со всех слоёв: Patroni, HAProxy и PgBouncer).
+yaml
+# Глобальные настройки сбора метрик
+global:
+  # Интервал опроса всех целей по умолчанию
+  scrape_interval: 15s
+  # Интервал проверки правил алертинга
+  evaluation_interval: 15s
+
+# Список файлов с правилами алертов
+rule_files:
+  - /etc/prometheus/rules/postgres_stack_alerts.yml
+
+# Список задач по сбору метрик (Targets)
+scrape_configs:
+  # 1. Метрики встроенного экспортера HAProxy (порт 8405 на lb1 и lb2)
+  - job_name: 'haproxy'
+    static_configs:
+      - targets: ['10.0.0.10:8405', '10.0.0.11:8405']
+
+  # 2. Метрики pgbouncer_exporter (порт 9127 на lb1 и lb2)
+  - job_name: 'pgbouncer'
+    static_configs:
+      - targets: ['10.0.0.10:9127', '10.0.0.11:9127']
+
+  # 3. Встроенные метрики REST API Patroni (порт 8008 на всех нодах БД pg1, pg2, pg3)
+  - job_name: 'patroni'
+    metrics_path: /metrics
+    static_configs:
+      - targets: ['10.0.0.1:8008', '10.0.0.2:8008', '10.0.0.3:8008']
+ 
+Файл правил алертов: /etc/prometheus/rules/postgres_stack_alerts.yml
+yaml
+groups:
+  - name: postgres_ha_stack_alerts
+    rules:
+      # 1. Критический алерт: HAProxy не видит активного мастера в кластере
+      - alert: PostgresPrimaryDown
+        expr: haproxy_backend_active_servers{proxy="bk_postgres_primary"} == 0
+        for: 10s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Нет доступного Primary-сервера PostgreSQL"
+          description: "HAProxy {{ $labels.instance }} не видит активного мастера в bk_postgres_primary."
+
+      # 2. Предупреждение: все реплики упали или отстали (чтение переключено на мастер)
+      - alert: PostgresAllReplicasDownOrLagging
+        expr: haproxy_backend_active_servers{proxy="bk_postgres_replicas"} == 0
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "Все реплики недоступны или отстают по lag"
+          description: "Пул bk_postgres_replicas пуст на {{ $labels.instance }}. Чтение перенаправлено на Primary."
+
+      # 3. Предупреждение: в PgBouncer образовалась очередь ожидающих клиентов
+      - alert: PgBouncerClientWaiting
+        expr: pgbouncer_pools_client_waiting_connections > 5
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "Очередь подключений в PgBouncer ({{ $labels.database }})"
+          description: "На {{ $labels.instance }} в очереди к БД {{ $labels.database }} скопилось {{ $value }} клиентов."
+
+      # 4. Критический алерт: упал один из узлов балансировки (HAProxy или PgBouncer)
+      - alert: LoadBalancerComponentDown
+        expr: up{job=~"haproxy|pgbouncer"} == 0
+        for: 20s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Сбой компонента балансировки ({{ $labels.job }})"
+          description: "Сервис {{ $labels.job }} на узле {{ $labels.instance }} недоступен."
+ 
+6. Готовые дашборды для импорта в Grafana
+После подключения Prometheus как источника данных (Data Source) в Grafana импортируйте три готовых дашборда по их официальным ID:
+HAProxy 2 Full: ID 12693 — отображает статусы фронтендов, пулов bk_postgres_primary / bk_postgres_replicas, активные сессии и ошибки.
+PgBouncer Dashboard: ID 14014 — отображает очереди ожидания (cl_waiting), утилизацию пулов (sv_active / sv_idle) и среднее время транзакций.
+Patroni Cluster Dashboard: ID 14932 — отображает текущего лидера кластера, роли нод, задержку репликации (WAL lag) и состояние etcd.
+Нужен ли краткий чек-лист аварийного тестирования (как безопасно проверить переключение VIP при падении PgBouncer/HAProxy и failover лидера Patroni перед запуском в продакшен)?
+
+
+
+
+приведи конфиги с пояснениями каждой строки к связке без Cloud NLB    -    связка (PostgreSQL/Patroni → HAProxy → PgBouncer  → Prometheus/Grafana), вместе с  Rsyslog
+Ниже представлен единый, полный комплект готовых продакшен-конфигураций для всей связки без облачного балансировщика (PostgreSQL/Patroni → HAProxy → PgBouncer → Keepalived + Rsyslog → Prometheus/Grafana) с подробным построчным пояснением каждого параметра.
+В этой архитектуре:
+Приложения подключаются к плавающему VIP 10.0.0.100:6432 (PgBouncer).
+Keepalived держит VIP на активном балансировщике (lb1) и переключает его на резервный (lb2), если упадёт либо PgBouncer, либо HAProxy.
+PgBouncer управляет пулами соединений и перенаправляет запросы в локальный HAProxy (127.0.0.1:5000 для записи и 127.0.0.1:5001 для чтения).
+HAProxy опрашивает REST API Patroni (порт 8008), направляет трафик на актуальный Primary или свежие Replicas, а логи пишет через Rsyslog в отдельные файлы.
+Prometheus собирает метрики с HAProxy (8405), PgBouncer (9127) и Patroni (8008).
+1. Конфигурация Patroni (на узлах БД pg1, pg2, pg3)
+Файл: /etc/patroni/patroni.yml (пример для pg1 10.0.0.1; на pg2 и pg3 меняются только name, listen, connect_address).
+yaml
+# Имя кластера в системе координации (etcd/Consul) — должно совпадать на всех нодах БД
+scope: postgres-cluster
+# Пространство имен в etcd
+namespace: /db/
+# Уникальное имя текущего узла (на pg2 указать pg2, на pg3 — pg3)
+name: pg1
+
+# Настройки встроенного REST API Patroni (именно его опрашивают HAProxy и Prometheus)
+restapi:
+  # Слушать на всех сетевых интерфейсах на порту 8008
+  listen: 0.0.0.0:8008
+  # Адрес, по которому другие ноды и HAProxy могут обращаться к API этого узла
+  connect_address: 10.0.0.1:8008
+
+# Подключение к кластеру etcd (хранилище состояния и блокировок лидера)
+etcd3:
+  hosts: 10.0.0.21:2379,10.0.0.22:2379,10.0.0.23:2379
+
+# Глобальные параметры кластера, записываемые в etcd при инициализации
+bootstrap:
+  dcs:
+    # Время жизни блокировки лидера (TTL) в секундах (если мастер зависнет, через 30с начнутся выборы)
+    ttl: 30
+    # Как часто (в секундах) Patroni проверяет состояние PostgreSQL и обновляет блокировку
+    loop_wait: 10
+    # Таймаут на выполнение операций рестарта/переключения
+    retry_timeout: 10
+    # Максимально допустимое отставание реплики (в байтах) для участия в выборах нового мастера (16 МБ)
+    maximum_lag_on_failover: 16777216
+    # Параметры самого PostgreSQL (рассчитаны под сервер 16 vCPU / 128 ГБ ОЗУ)
+    postgresql:
+      use_pg_rewind: true
+      use_slots: true
+      parameters:
+        # Максимум соединений к БД (с запасом под пулы двух PgBouncer + репликация и админы)
+        max_connections: 250
+        # 25% от 128 ГБ ОЗУ — основной кэш страниц в памяти PostgreSQL
+        shared_buffers: 32GB
+        # 75% от 128 ГБ ОЗУ — оценка доступного кэша (ОС + shared_buffers) для планировщика запросов
+        effective_cache_size: 96GB
+        # Память на сортировки и хэши в одной операции
+        work_mem: 64MB
+        # Память для операций обслуживания (VACUUM, CREATE INDEX)
+        maintenance_work_mem: 2GB
+        # Оптимизация под быстрые NVMe/SSD диски
+        random_page_cost: 1.1
+        effective_io_concurrency: 200
+
+# Локальные настройки запуска экземпляра PostgreSQL на этой ноде
+postgresql:
+  # Порт, на котором PostgreSQL принимает клиентские подключения (от HAProxy)
+  listen: 0.0.0.0:5432
+  # IP и порт этого узла для подключения реплик и балансировщиков
+  connect_address: 10.0.0.1:5432
+  # Директория файлов базы данных
+  data_dir: /var/lib/postgresql/16/main
+  # Путь к исполняемым файлам PostgreSQL
+  bin_dir: /usr/lib/postgresql/16/bin
+  # Учетные данные для репликации и суперпользователя
+  authentication:
+    replication:
+      username: replicator
+      password: StrongReplPassword123!
+    superuser:
+      username: postgres
+      password: StrongSuperPassword123!
+ 
+2. Конфигурация Rsyslog (на балансировщиках lb1 и lb2)
+Файл: /etc/rsyslog.d/49-haproxy.conf (идентичен на lb1 и lb2; предварительно выполните sudo mkdir -p /var/lib/haproxy/dev).
+text
+# Создает UNIX-сокет внутри изолированной директории (chroot) HAProxy,
+# так как процесс HAProxy не видит системный /dev/log за пределами своей папки
+$AddUnixListenSocket /var/lib/haproxy/dev/log
+
+# Перенаправляет все логи из канала local0 (сессии и трафик) в файл haproxy.log.
+# Знак "-" перед путем включает буферизацию записи на диск, чтобы логирование не тормозило сеть.
+local0.* -/var/log/haproxy.log
+
+# Перенаправляет важные системные события из канала local1 (уровень notice и выше:
+# смена лидера, падение или восстановление ноды БД) в отдельный административный лог.
+local1.notice -/var/log/haproxy-admin.log
+
+# Останавливает дальнейшую обработку этих сообщений, чтобы они не дублировались в общий /var/log/syslog
+& stop
+ 
+3. Конфигурация HAProxy (на балансировщиках lb1 и lb2)
+Файл: /etc/haproxy/haproxy.cfg (полностью идентичен на lb1 и lb2).
+haproxy
+# Системные настройки процесса HAProxy
+global
+    # Отправлять все рабочие логи в rsyslog в канал local0
+    log /dev/log local0
+    # Отправлять важные системные события (смена статуса нод БД) в канал local1
+    log /dev/log local1 notice
+    # Изолировать процесс в пустой папке для защиты от взлома
+    chroot /var/lib/haproxy
+    # Создать сокет для управления без перезапуска (mode 660 — доступ группе, level admin — полные права,
+    # expose-fd listeners — сохранение открытых портов при бесшовном reload)
+    stats socket /run/haproxy/admin.sock mode 660 level admin expose-fd listeners
+    # Таймаут бездействия при подключении к сокету управления
+    stats timeout 30s
+    # Сбросить права root и работать от непривилегированного пользователя haproxy
+    user haproxy
+    group haproxy
+    # Запустить в фоновом режиме (демон)
+    daemon
+    # Глобальный лимит одновременных TCP-соединений на весь процесс
+    maxconn 10000
+
+# Базовые параметры для всех фронтендов и бэкендов
+defaults
+    # Наследовать настройки логирования из global
+    log     global
+    # Работать на уровне TCP (передача сырого бинарного трафика PostgreSQL)
+    mode    tcp
+    # Включить подробное логирование сессий (длительность, байты, флаги обрыва)
+    option  tcplog
+    # Не записывать в лог пустые проверки портов от систем мониторинга
+    option  dontlognull
+    # Число попыток переподключения к ноде БД при сетевом сбое
+    retries 3
+    # Максимальное время ожидания установки TCP-соединения с нодой БД
+    timeout connect 5s
+    # Максимальное время простоя клиента (локального PgBouncer)
+    timeout client  1h
+    # Максимальное время ожидания ответа от PostgreSQL
+    timeout server  1h
+    # Максимальное время ожидания ответа от API Patroni при проверке здоровья
+    timeout check   2s
+
+# Веб-статистика HAProxy (http://10.0.0)
+listen stats
+    # Слушать порт 7000 на всех интерфейсах
+    bind *:7000
+    # Переключиться в режим HTTP для отображения веб-панели
+    mode http
+    # Включить страницу статистики
+    stats enable
+    # Путь к панели в браузере
+    stats uri /stats
+    # Автообновление страницы каждые 5 секунд
+    stats refresh 5s
+    # Логин и пароль для входа (замените на свои!)
+    stats auth admin:ChangeThisStrongPassword123!
+    # Не записывать заходы в панель в общий лог
+    no log
+
+# Точка входа 1: Запись (слушает ТОЛЬКО локально для PgBouncer) -> 127.0.0.1:5000
+frontend ft_postgres_primary
+    # Принимать подключения только с локального интерфейса от PgBouncer
+    bind 127.0.0.1:5000
+    # Максимум соединений на этот фронтенд
+    maxconn 5000
+    # Направлять весь трафик в пул мастеров
+    default_backend bk_postgres_primary
+
+backend bk_postgres_primary
+    # Включить проверку здоровья серверов по протоколу HTTP
+    option httpchk
+    # Опрашивать эндпоинт /primary в Patroni (отдает 200 OK только на текущем лидере)
+    http-check send meth GET uri /primary
+    # Считать узел активным (UP) только при получении HTTP 200
+    http-check expect status 200
+    # Параметры проверки: раз в 2 сек, 2 сбоя = DOWN, 2 успеха = UP;
+    # при падении мастера мгновенно разрывать старые сессии (on-marked-down shutdown-sessions)
+    default-server inter 2s fall 2 rise 2 on-marked-down shutdown-sessions maxconn 1000
+    # Узлы кластера БД (порт 5432 для трафика, порт 8008 для опроса API Patroni)
+    server pg1 10.0.0.1:5432 check port 8008
+    server pg2 10.0.0.2:5432 check port 8008
+    server pg3 10.0.0.3:5432 check port 8008
+
+# Точка входа 2: Чтение (слушает ТОЛЬКО локально для PgBouncer) -> 127.0.0.1:5001
+frontend ft_postgres_replicas
+    # Принимать подключения только с локального интерфейса от PgBouncer
+    bind 127.0.0.1:5001
+    # Максимум соединений на этот фронтенд
+    maxconn 5000
+    # Условие (ACL): истинно, если живых реплик в пуле осталось меньше 1 (то есть 0)
+    acl no_replicas nbsrv(bk_postgres_replicas) lt 1
+    # Если все реплики упали или отстали по lag — перенаправить чтение на мастер
+    use_backend bk_postgres_primary if no_replicas
+    # В штатном режиме отправлять трафик в пул реплик
+    default_backend bk_postgres_replicas
+
+backend bk_postgres_replicas
+    # Балансировать запросы на реплику с наименьшим числом активных соединений
+    balance leastconn
+    # Включить HTTP-проверку здоровья
+    option httpchk
+    # Опрашивать /replica с учетом отставания WAL не более 16 МБ
+    http-check send meth GET uri /replica?lag=16MB
+    # Считать реплику готовой к работе только при ответе HTTP 200
+    http-check expect status 200
+    # Аналогичные параметры проверок и принудительного сброса зависших сессий
+    default-server inter 2s fall 2 rise 2 on-marked-down shutdown-sessions maxconn 1000
+    server pg1 10.0.0.1:5432 check port 8008
+    server pg2 10.0.0.2:5432 check port 8008
+    server pg3 10.0.0.3:5432 check port 8008
+
+# Встроенный Prometheus Exporter для HAProxy -> Порт 8405
+frontend prometheus
+    # Слушать порт 8405 для опроса сервером Prometheus
+    bind *:8405
+    # Использовать режим HTTP
+    mode http
+    # Отдавать метрики встроенным модулем по пути /metrics
+    http-request use-service prometheus-exporter if { path /metrics }
+    # Не записывать регулярные запросы Prometheus в общий лог
+    no log
+ 
+4. Конфигурация PgBouncer (на балансировщиках lb1 и lb2)
+Файл: /etc/pgbouncer/pgbouncer.ini (полностью идентичен на lb1 и lb2).
+ini
+# Маршрутизация виртуальных баз в локальный HAProxy
+[databases]
+; Виртуальная база для записи -> подключается к локальному HAProxy на порт 5000 (Primary)
+mydb_rw = host=127.0.0.1 port=5000 dbname=mydb
+
+; Виртуальная база для чтения -> подключается к локальному HAProxy на порт 5001 (Replicas)
+mydb_ro = host=127.0.0.1 port=5001 dbname=mydb
+
+# Основные параметры пулера и лимиты
+[pgbouncer]
+; Слушать все сетевые интерфейсы (включая плавающий VIP 10.0.0.100)
+listen_addr = 0.0.0.0
+; Порт, на который подключаются приложения
+listen_port = 6432
+; Директория для локального UNIX-сокета (используется для входа в консоль через psql)
+unix_socket_dir = /var/run/postgresql
+; Путь к основному файлу логов PgBouncer
+logfile = /var/log/postgresql/pgbouncer.log
+; Путь к PID-файлу (нужен для ротации логов через logrotate)
+pidfile = /var/run/postgresql/pgbouncer.pid
+
+; Метод проверки паролей клиентов
+auth_type = scram-sha-256
+; Файл со списком разрешенных логинов и их SCRAM-хэшами из pg_shadow
+auth_file = /etc/pgbouncer/userlist.txt
+; Пользователи с правами администратора консоли PgBouncer
+admin_users = postgres, pgbouncer
+; Пользователь только для чтения статистики (используется pgbouncer_exporter)
+stats_users = stats_user
+
+; Режим пулинга: transaction — соединение с БД выдается клиенту только на время транзакции
+pool_mode = transaction
+; Встроенный кэш подготовленных запросов (PgBouncer 1.21+) для работы без правки кода приложений
+max_prepared_statements = 200
+
+; Максимальное число клиентских подключений от приложений к одному PgBouncer
+max_client_conn = 5000
+; Базовый размер пула соединений к БД на каждую пару (база + пользователь)
+default_pool_size = 5
+; Минимальное число прогретых соединений, которые держатся открытыми всегда
+min_pool_size = 1
+; Дополнительные резервные соединения, выдаваемые при резком скачке нагрузки
+reserve_pool_size = 3
+; Через сколько секунд ожидания в очереди активировать резервный пул
+reserve_pool_timeout = 2
+; Жесткий потолок соединений на всю реальную базу с одного узла lb (защита 16 vCPU от перегрузки)
+max_db_connections = 25
+; Максимальное число соединений для одного конкретного логина (защита от монополизации пула)
+max_user_connections = 10
+
+; Включить отправку системных TCP Keepalive-пакетов для обнаружения сетевых обрывов
+tcp_keepalive = 1
+; Начинать проверку тихого соединения через 60 секунд простоя
+tcp_keepidle = 60
+; Повторять проверочные пакеты каждые 10 секунд
+tcp_keepintvl = 10
+; Разорвать соединение после 3 неудачных проверок подряд
+tcp_keepcnt = 3
+; Максимальное время жизни одного серверного соединения к PostgreSQL (1 час)
+server_lifetime = 3600
+; Закрывать лишние простаивающие соединения с БД через 10 минут бездействия
+server_idle_timeout = 600
+; Максимальное время ожидания свободного слота в очереди до выдачи ошибки таймаута клиенту
+query_wait_timeout = 30
+
+; Ждать 1 секунду перед повторной попыткой входа в БД после обрыва (ускоряет восстановление при failover)
+server_login_retry = 1
+; Очищать состояние сессии (временные таблицы, переменные) перед передачей коннекта другому клиенту
+server_reset_query = DISCARD ALL
+
+; Не логировать каждое успешное подключение клиента (экономит диск и CPU)
+log_connections = 0
+; Не логировать каждое штатное отключение клиента
+log_disconnections = 0
+; Обязательно логировать ошибки пулера и сбои подключения к PostgreSQL
+log_pooler_errors = 1
+ 
+5. Конфигурация Keepalived (на балансировщиках lb1 и lb2)
+Файл: /etc/keepalived/keepalived.conf (на lb1 — MASTER, на lb2 — BACKUP).
+text
+# Глобальные настройки службы Keepalived
+global_defs {
+    # Уникальное имя этого сервера (на lb2 указать LVS_LB_2)
+    router_id LVS_LB_1
+    # Пользователь ОС, от имени которого запускаются скрипты проверки
+    script_user root
+    # Включает строгую проверку прав доступа к скриптам
+    enable_script_security
+}
+
+# Проверка здоровья обоих сервисов связки (HAProxy и PgBouncer)
+vrrp_script chk_lb_stack {
+    # Проверяет, что запущены ОБА процесса: и haproxy, и pgbouncer.
+    # При падении любого из них VIP автоматически переедет на резервный узел.
+    script "/bin/sh -c '/usr/bin/killall -0 haproxy && /usr/bin/killall -0 pgbouncer'"
+    # Запускать проверку каждые 2 секунды
+    interval 2
+    # При успехе добавлять +2 к приоритету узла (при сбое приоритет упадет на 2)
+    weight 2
+}
+
+# Настройка виртуального роутера (VRRP)
+vrrp_instance VI_POSTGRES {
+    # Начальная роль узла (на lb1 — MASTER, на lb2 — BACKUP)
+    state MASTER
+    # Имя сетевого интерфейса для назначения VIP (проверить через ip -br a)
+    interface eth0
+    # Идентификатор группы VRRP (1-255), одинаковый на lb1 и lb2
+    virtual_router_id 51
+    # Базовый приоритет узла (на lb1 — 101, на lb2 — 100)
+    priority 101
+    # Интервал отправки сигналов «я жив» (в секундах)
+    advert_int 1
+
+    # Режим Unicast: реальный IP текущего сервера (на lb2 указать 10.0.0.11).
+    # Для Bare-metal / VMware строки unicast_src_ip и unicast_peer можно удалить.
+    unicast_src_ip 10.0.0.10
+    # Реальный IP соседнего балансировщика (на lb2 указать 10.0.0.10)
+    unicast_peer {
+        10.0.0.11
+    }
+
+    # Аутентификация между узлами Keepalived
+    authentication {
+        # Тип проверки (по паролю)
+        auth_type PASS
+        # Общий пароль (строго до 8 символов, одинаковый на обоих узлах)
+        auth_pass VrrpPass1
+    }
+
+    # Плавающий IP-адрес (VIP), на который подключаются приложения (порт 6432)
+    virtual_ipaddress {
+        10.0.0.100/24
+    }
+
+    # Привязка скрипта проверки chk_lb_stack к судьбе плавающего IP
+    track_script {
+        chk_lb_stack
+    }
+}
+ 
+6. Конфигурация Prometheus (на сервере мониторинга)
+Файл: /etc/prometheus/prometheus.yml
+yaml
+# Глобальные настройки сбора метрик
+global:
+  # Интервал опроса всех целей по умолчанию
+  scrape_interval: 15s
+  # Интервал проверки правил алертинга
+  evaluation_interval: 15s
+
+# Список файлов с правилами алертов
+rule_files:
+  - /etc/prometheus/rules/postgres_stack_alerts.yml
+
+# Список задач по сбору метрик (Targets)
+scrape_configs:
+  # 1. Метрики встроенного экспортера HAProxy (порт 8405 на lb1 и lb2)
+  - job_name: 'haproxy'
+    static_configs:
+      - targets: ['10.0.0.10:8405', '10.0.0.11:8405']
+
+  # 2. Метрики pgbouncer_exporter (порт 9127 на lb1 и lb2)
+  - job_name: 'pgbouncer'
+    static_configs:
+      - targets: ['10.0.0.10:9127', '10.0.0.11:9127']
+
+  # 3. Встроенные метрики REST API Patroni (порт 8008 на всех нодах БД pg1, pg2, pg3)
+  - job_name: 'patroni'
+    metrics_path: /metrics
+    static_configs:
+      - targets: ['10.0.0.1:8008', '10.0.0.2:8008', '10.0.0.3:8008']
+ 
+Файл правил алертов: /etc/prometheus/rules/postgres_stack_alerts.yml
+yaml
+groups:
+  - name: postgres_ha_stack_alerts
+    rules:
+      # 1. Критический алерт: HAProxy не видит активного мастера в кластере
+      - alert: PostgresPrimaryDown
+        # Срабатывает, если число активных серверов в пуле записи равно 0
+        expr: haproxy_backend_active_servers{proxy="bk_postgres_primary"} == 0
+        # Ждать 10 секунд перед отправкой (защита от ложных срабатываний при плановом switchover)
+        for: 10s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Нет доступного Primary-сервера PostgreSQL"
+          description: "HAProxy {{ $labels.instance }} не видит активного мастера в bk_postgres_primary."
+
+      # 2. Предупреждение: все реплики упали или отстали (чтение переключено на мастер)
+      - alert: PostgresAllReplicasDownOrLagging
+        # Срабатывает, если в пуле чтения не осталось ни одной живой/актуальной реплики
+        expr: haproxy_backend_active_servers{proxy="bk_postgres_replicas"} == 0
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "Все реплики недоступны или отстают по lag"
+          description: "Пул bk_postgres_replicas пуст на {{ $labels.instance }}. Чтение перенаправлено на Primary."
+
+      # 3. Предупреждение: в PgBouncer образовалась очередь ожидающих клиентов
+      - alert: PgBouncerClientWaiting
+        # Срабатывает, если более 5 клиентов ждут свободный слот в пуле дольше 30 секунд
+        expr: pgbouncer_pools_client_waiting_connections > 5
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "Очередь подключений в PgBouncer ({{ $labels.database }})"
+          description: "На {{ $labels.instance }} в очереди к БД {{ $labels.database }} скопилось {{ $value }} клиентов."
+
+      # 4. Критический алерт: упал один из компонентов балансировки (HAProxy или PgBouncer)
+      - alert: LoadBalancerComponentDown
+        # Срабатывает, если Prometheus не может опросить экспортер на порту 8405 или 9127
+        expr: up{job=~"haproxy|pgbouncer"} == 0
+        for: 20s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Сбой компонента балансировки ({{ $labels.job }})"
+          description: "Сервис {{ $labels.job }} на узле {{ $labels.instance }} недоступен."
+ 
+7. Дашборды для импорта в Grafana
+После добавления Prometheus в качестве Data Source в Grafana импортируйте три готовых дашборда по их официальным ID:
+HAProxy 2 Full: ID 12693 — статусы фронтендов, пулов bk_postgres_primary / bk_postgres_replicas, активные сессии и ошибки.
+PgBouncer Dashboard: ID 14014 — очереди ожидания (cl_waiting), утилизация пулов (sv_active / sv_idle) и среднее время транзакций.
+Patroni Cluster Dashboard: ID 14932 — текущий лидер кластера, роли нод, задержка репликации (WAL lag) и состояние etcd.
+Нужен ли краткий чек-лист аварийного тестирования (как безопасно проверить переключение VIP при падении PgBouncer/HAProxy и failover лидера Patroni перед запуском в продакшен)?
+
+
+
+
+а Rsyslog с haproxy будет забирать логи?
+Да, Rsyslog будет гарантированно забирать все логи от HAProxy, потому что в приведённых конфигах они связаны напрямую через общий UNIX-сокет внутри chroot-окружения.
+Вот как именно стыкуются эти две настройки:
+Со стороны HAProxy (haproxy.cfg):
+Директива chroot /var/lib/haproxy запирает процесс HAProxy в этой папке (она становится для него корневой /).
+Директива log /dev/log local0 заставляет HAProxy писать логи в /dev/log внутри своей изолированной папки — то есть по реальному пути /var/lib/haproxy/dev/log.
+Со стороны Rsyslog (49-haproxy.conf):
+Директива $AddUnixListenSocket /var/lib/haproxy/dev/log заставляет Rsyslog создать слушающий сокет ровно по этому же пути и «выслушивать» всё, что туда отправляет HAProxy.
+Правила local0.* и local1.notice перехватывают эти сообщения и раскладывают их в /var/log/haproxy.log и /var/log/haproxy-admin.log.
+Важное условие для запуска
+Чтобы Rsyslog смог создать этот сокет при старте, папка /var/lib/haproxy/dev должна существовать заранее, а rsyslog нужно перезапустить до или сразу после запуска HAProxy:
+bash
+sudo mkdir -p /var/lib/haproxy/dev
+sudo systemctl restart rsyslog
+sudo systemctl restart haproxy
+ 
+Как сразу убедиться, что всё работает:
+Проверьте, что сокет появился, и загляните в лог-файл:
+bash
+ls -l /var/lib/haproxy/dev/log
+sudo tail -n 20 /var/log/haproxy-admin.log
+ 
+В haproxy-admin.log сразу появятся записи о запуске HAProxy и переходе нод PostgreSQL в статус UP.
+Нужен ли краткий чек-лист аварийного тестирования перед запуском в продакшен (как проверить переключение VIP при сбое служб и отработку failover в Patroni)?
+
+
+
+
+Нужен краткий чек-лист аварийного тестирования перед запуском в продакшен - как проверить переключение VIP при сбое служб и отработку failover в Patroni
+Краткий чек-лист из 5 сценариев для проверки отказоустойчивости перед запуском в продакшен.
+Перед началом тестов запустите в отдельном окне терминала непрерывный мониторинг подключений через VIP (10.0.0.100), чтобы в реальном времени видеть паузу при переключении (в норме — 1–4 секунды):
+bash
+# Запускать на клиентской машине: проверяет запись и чтение каждую секунду
+while true; do
+  date +%H:%M:%S
+  psql "postgresql://app_user:pass@10.0.0.100:6432/mydb_rw" -tAc "SELECT 'RW:', inet_server_addr(), pg_is_in_recovery();"
+  psql "postgresql://app_user:pass@10.0.0.100:6432/mydb_ro" -tAc "SELECT 'RO:', inet_server_addr(), pg_is_in_recovery();"
+  sleep 1
+done
+ 
+(В норме: RW возвращает IP мастера и f (false), а RO возвращает IP реплик и t (true)).
+Тест 1. Падение PgBouncer на активном балансировщике (lb1)
+Проверяем, что Keepalived отслеживает состояние пулера и уводит VIP на резервный узел.
+Действие: на lb1 остановите PgBouncer:
+bash
+sudo systemctl stop pgbouncer
+ 
+Ожидаемый результат (через 2–3 секунды):
+На lb1 адрес 10.0.0.100 исчезает (ip -br a show eth0), на lb2 — появляется.
+В цикле мониторинга запросы RW и RO продолжают идти без ошибок через lb2.
+Восстановление: запустите sudo systemctl start pgbouncer на lb1 — VIP вернётся на lb1 (так как у него выше priority).
+Тест 2. Падение HAProxy на активном балансировщике (lb1)
+Проверяем вторую половину скрипта chk_lb_stack в Keepalived.
+Действие: на lb1 остановите HAProxy:
+bash
+sudo systemctl stop haproxy
+ 
+Ожидаемый результат:
+VIP 10.0.0.100 мгновенно переезжает на lb2.
+В Prometheus срабатывает алерт LoadBalancerComponentDown.
+Восстановление: запустите sudo systemctl start haproxy на lb1.
+Тест 3. Управляемое переключение лидера (Switchover) в Patroni
+Проверяем, насколько быстро HAProxy и PgBouncer переключают пишущий трафик на нового мастера.
+Действие: на любой ноде БД (pg1) выполните плановую смену лидера:
+bash
+sudo patronictl -c /etc/patroni/patroni.yml switchover
+ 
+(Выберите текущего мастера и кандидата на повышение).
+Ожидаемый результат:
+Запросы RW в цикле мониторинга могут выдать 1 ошибку разрыва сессии (on-marked-down shutdown-sessions), а через 2–4 секунды начнут возвращать IP нового мастера (pg_is_in_recovery = f).
+В /var/log/haproxy-admin.log появится запись о смене статусов серверов (DOWN для старого мастера, UP для нового).
+Тест 4. Жёсткое падение текущего мастера (kill -9 или выключение ВМ)
+Проверяем автоматический Failover и работу блокировок etcd.
+Действие: на текущем сервере-лидере жёстко остановите службу Patroni (или «выдерните питание» ВМ в облаке):
+bash
+sudo systemctl stop patroni
+ 
+Ожидаемый результат:
+Пауза в доступности записи (RW) длится не дольше ttl (около 10–30 секунд), после чего одна из реплик становится новым мастером, и запись восстанавливается.
+Если на время выборов сработал алерт PostgresPrimaryDown, после повышения реплики он автоматически закрывается (Resolved).
+Восстановление: запустите sudo systemctl start patroni на бывшем мастере — он автоматически подключится к кластеру в роли реплики (при необходимости выполнив pg_rewind).
+Тест 5. Падение всех реплик (проверка фолбэка чтения на мастер)
+Проверяем правило acl no_replicas nbsrv(bk_postgres_replicas) lt 1 в HAProxy.
+Действие: остановите службу patroni поочерёдно на всех репликах (pg2 и pg3).
+Ожидаемый результат:
+В цикле мониторинга запросы RO (mydb_ro) не падают с ошибкой, а автоматически начинают возвращать IP мастера (pg_is_in_recovery = f).
+Через 30 секунд в Prometheus срабатывает предупреждение PostgresAllReplicasDownOrLagging.
+Восстановление: запустите patroni на репликах — как только они догонят мастер по WAL (lag <= 16MB), запросы RO снова автоматически уйдут на реплики.
+Все этапы конфигурации и тестирования разобраны. Если при проведении тестов возникнут ошибки в логах (haproxy-admin.log, pgbouncer.log или журнале patroni), присылайте их сюда — помогу расшифровать и устранить причину.
+
+
+
+
+Skip to previous prompt
+Ask anything
+
+
+
+AI Mode response is ready
+Ask about
